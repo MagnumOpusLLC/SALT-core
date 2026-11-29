@@ -77,6 +77,10 @@ static id<MTLDevice> _dev;
 static id<MTLLibrary> _offline_library;
 static id<MTLComputePipelineState> _pso;
 static id<MTLCommandQueue> _queue;
+static int _selected_residency_enabled;
+static id<MTLResidencySet> _selected_residency_set;
+static uint32_t _selected_residency_count;
+static uint32_t _selected_residency_commits;
 /* cached weight buffers (never change between tokens) */
 static id<MTLBuffer> _bv, _bs, _bb;
 static id<MTLBuffer> _bx, _by;    /* per-token x / y */
@@ -343,6 +347,12 @@ int salt_gpu_startup_requirements(
 
 int salt_gpu_init(void) {
     if (_dev) return 0;
+    {
+        const char *selected_residency =
+            getenv("SALT_METAL_SELECTED_RESIDENCY_SET");
+        _selected_residency_enabled = selected_residency &&
+            strcmp(selected_residency, "1") == 0;
+    }
     @autoreleasepool {
         _dev = MTLCreateSystemDefaultDevice();
         if (!_dev) return -1;
@@ -1146,6 +1156,56 @@ static int metal_selected_resources_prepare(int capacity) {
     return 0;
 }
 
+static int metal_selected_residency_prepare(int capacity) {
+    if (!_selected_residency_enabled) return 0;
+    if (_selected_residency_set || !_dev || !_bqueue2 || capacity < 1)
+        return -1;
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *descriptor =
+            [[MTLResidencySetDescriptor alloc] init];
+        NSError *error = nil;
+        if (!descriptor) return -1;
+        descriptor.label = @"salt-selected-expert-seats";
+        descriptor.initialCapacity = (NSUInteger)capacity;
+        _selected_residency_set =
+            [_dev newResidencySetWithDescriptor:descriptor error:&error];
+        [descriptor release];
+        if (!_selected_residency_set) return -1;
+        [_bqueue2 addResidencySet:_selected_residency_set];
+        [_selected_residency_set requestResidency];
+        _selected_residency_count = 0u;
+        _selected_residency_commits = 0u;
+        return 0;
+    }
+    return -1;
+}
+
+static int metal_selected_residency_add(id<MTLBuffer> map) {
+    if (!_selected_residency_enabled) return 0;
+    if (!_selected_residency_set || !map ||
+            _selected_residency_count == UINT32_MAX ||
+            _selected_residency_commits == UINT32_MAX)
+        return -1;
+    [_selected_residency_set addAllocation:map];
+    [_selected_residency_set commit];
+    _selected_residency_count++;
+    _selected_residency_commits++;
+    return 0;
+}
+
+static int metal_selected_residency_remove(id<MTLBuffer> map) {
+    if (!_selected_residency_enabled) return 0;
+    if (!_selected_residency_set || !map ||
+            _selected_residency_count == 0u ||
+            _selected_residency_commits == UINT32_MAX)
+        return -1;
+    [_selected_residency_set removeAllocation:map];
+    [_selected_residency_set commit];
+    _selected_residency_count--;
+    _selected_residency_commits++;
+    return 0;
+}
+
 int salt_gpu_selected_resources_prepare(int capacity, int logical_capacity) {
     if (!_dev || !metal_selected_capacity_valid(capacity, logical_capacity,
             (size_t)[_dev maxBufferLength]) ||
@@ -1167,7 +1227,8 @@ int salt_gpu_selected_resources_prepare(int capacity, int logical_capacity) {
     if (!_selected_cache_resources || !_selected_logical_slots ||
         !_selected_logical_payload_offsets || ![_selected_logical_slots contents] ||
         ![_selected_logical_payload_offsets contents] ||
-        metal_selected_resources_prepare(capacity) != 0) {
+        metal_selected_resources_prepare(capacity) != 0 ||
+        metal_selected_residency_prepare(capacity) != 0) {
         free(_selected_cache_resources);
         _selected_cache_resources = NULL;
         metal_release(_selected_logical_slots);
@@ -1226,6 +1287,10 @@ int salt_gpu_selected_resource_bind(int slot, uint64_t logical_resource_id,
             return -1;
         }
     }
+    if (metal_selected_residency_add(map) != 0) {
+        metal_release(map);
+        return -1;
+    }
     resource->map = map;
     resource->base = (const uint8_t *)base;
     resource->nbytes = nbytes;
@@ -1267,6 +1332,8 @@ int salt_gpu_selected_resource_unbind(int slot,
     if (resource->logical_resource_id != logical_resource_id ||
         _selected_logical_slot_host[logical_resource_id] != slot ||
         (!_selected_retirement_fenced && salt_gpu_sync() != 0))
+        return -1;
+    if (metal_selected_residency_remove(resource->map) != 0)
         return -1;
     _selected_logical_slot_host[logical_resource_id] = -1;
     _selected_logical_payload_host[logical_resource_id] = 0;
@@ -3527,8 +3594,12 @@ int salt_gpu_q4_moe_chain_selected(const SaltGpuMoeExpert *experts, int count,
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             uint32_t elements = (uint32_t)(total_rows * (uint32_t)routed);
             if (!cb || !enc) goto done;
-            for (int i = 0; i < count; i++)
-                [enc useResource:views[i] usage:MTLResourceUsageRead];
+            if (_selected_residency_enabled) {
+                if (!_selected_residency_set) goto done;
+            } else {
+                for (int i = 0; i < count; i++)
+                    [enc useResource:views[i] usage:MTLResourceUsageRead];
+            }
             if (metal_selected_encode(enc, _wave_selected_args,
                     input_buffer, gate_buffer, 0,
                     2 * count, routed, max_group) != 0) {
@@ -3682,6 +3753,18 @@ static int salt_gpu_free_impl(void) {
     _selected_logical_payload_host = NULL;
     _selected_logical_capacity = 0;
     metal_release(_btiled_pso); _btiled_pso = nil;
+    if (_selected_residency_set) {
+        if (@available(macOS 15.0, *)) {
+            if (_bqueue2)
+                [_bqueue2 removeResidencySet:_selected_residency_set];
+            [_selected_residency_set endResidency];
+        }
+        metal_release(_selected_residency_set);
+        _selected_residency_set = nil;
+    }
+    _selected_residency_count = 0u;
+    _selected_residency_commits = 0u;
+    _selected_residency_enabled = 0;
     metal_release(_bqueue2); _bqueue2 = nil;
     metal_release(_transform_pso); _transform_pso = nil;
     metal_release(_attention_pso); _attention_pso = nil;
