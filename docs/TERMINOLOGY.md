@@ -1,9 +1,8 @@
 # Salt terminology
 
-This file is the canonical vocabulary for active Salt architecture, runtime,
-configuration, tests, and reports. Source-field names and historical documents
-do not redefine these terms. Dated evidence keeps its original scope, but new
-work must use the definitions below.
+This file is the canonical vocabulary for current Salt architecture, runtime,
+configuration, and public interfaces. Source-field names do not redefine these
+terms.
 
 ## NFQ
 
@@ -278,7 +277,7 @@ trajectory. It still uses the same live PREFILL state and TARGET verifier.
 | `SALT_TARGET_N_PARALLEL` | Legacy-named control selecting the optional physical X-row parallel realization. It never changes configured X, causal ancestry, target selection, or commit. |
 | `SALT_TARGET_MATRIX_FLOW` | Selects the optional matrix-flow realization for TARGET projections. It changes dispatch shape only. |
 | `SALT_TARGET_GPU_EXPERTS` | Selects the compatibility GPU-expert TARGET path where explicitly qualified. It is separate from the complete GPU TARGET program and must not silently introduce CPU fallback. |
-| `SALT_TEXT_FINE_TOKEN` | Selects the complete compiled 689-cell B=1 executor for one scheduler-selected known token. It is a physical bootstrap/correction control, not a proposer, N/F/Q switch, DPR switch, or generic continuous mode. It remains off where measured slower; `spark-hmm` uses it for complete pageable-GPU one-token execution and `rocm` uses it to keep the bounded cold bootstrap/correction inside the complete HIP program before returning to retained-projection/NFQ TARGET. |
+| `SALT_TEXT_FINE_TOKEN` | Selects the complete compiled 689-cell B=1 executor for one scheduler-selected known token. It is a physical bootstrap/correction control, not a proposer, N/F/Q switch, DPR switch, or generic continuous mode. |
 | `SALT_TOKEN_CPU_FLOW` | Selects the retained CPU ordinary-token flow control. It affects physical realization only. |
 | `SALT_TOKEN_CPU_GRAPH` | Selects the retained CPU ordinary-token graph control. It is distinct from `SALT_TARGET_CPU_GRAPH`. |
 | `SALT_EXPERT_MATRIX_WAVES` | Selects the optional persistent-worker expert matrix-wave realization. It does not change routing, expert arithmetic order, or the layer fence. |
@@ -290,11 +289,8 @@ deriving X from N.
 
 `SALT_TEXT_FINE_TOKEN=1` sends a known token through
 `salt_text_execute_all()` with one complete submission/fence and canonical KV
-publication. It is not universally enabled because B=1 cannot amortize the
-complete program: CUDA measured `190.892 ms/token` versus approximately
-`65-69 ms/token` for the accepted path, and the attempted CPU default was
-rejected as a regression. A shared semantic scheduler does not require one
-universally fastest physical B1 implementation.
+publication. A shared semantic scheduler does not require one universally
+selected physical B1 implementation; the model recipe owns that policy.
 
 ### Weight addressability, trunk, and expert residency
 
