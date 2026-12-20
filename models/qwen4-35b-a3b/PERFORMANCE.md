@@ -2,6 +2,34 @@
 
 [Build and serve](../../README.md#qwen4-quick-start) · [48 reference measurements](benchmark.csv)
 
+## P4096/O128 on Mac and Intel CPU · December 20, 2026
+
+These are reference-build measurements, not timings of the SALT Core release
+binary. Each host served one fresh, greedy, nonstreaming request with MLX
+affine Q4, W8, B512, no assistant or proof hashing, and manifest recording
+on. Both returned 128 tokens at the cap. Whole tk/s = (4,096 + 128) / HTTP
+seconds, excluding startup. Peak RSS is the sampled sum for the server and
+its descendants (80 ms polling interval, decimal GB); it may count shared
+pages more than once.
+
+| Host · whole-prompt X1 | CTX | RSS cutoff GB | Prefill ms/input | Decode ms/advance | HTTP s | Whole tk/s | Peak RSS GB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| M4 Pro · mixed Metal | 5120 | 4.5 | 23.397 | 177.745 | 118.534 | 35.635 | 3.954 |
+| Intel c6i.2xlarge · CPU | 17408 | 6 | 209.507 | 690.283 | 946.276 | 4.464 | 3.438 |
+
+Both used `QWEN4_BANK_POLICY=whole-prompt`, `QWEN4_PREFILL_B=512`,
+`QWEN4_SPEC_WIDTH=1`, `--mem-limit-gb 6` and `lookahead` expert space.
+Three banks held 1,358,954,496 bytes of expert weights. PREFILL loaded each
+of 40 layers once, processing eight tiles per layer. The 19,166,764,288
+logical bytes delivered across that pass are neither simultaneous residency
+nor measured disk traffic. DECODE used 12 expert seats per layer and no
+retained dense layers. Its denominator is 127 advances after the first token.
+
+The same request produced identical prompt IDs, output IDs, text and final
+position (4,223) on both hosts. CTX is the compiled capacity, not the prompt
+length. Different capacities and a single run per host do not establish a
+hardware speed ratio or full-state identity.
+
 ## Long-request checks · December 20, 2026
 
 SALT Core, MLX affine Q4, W8, X1, greedy, independent fresh HTTP processes,

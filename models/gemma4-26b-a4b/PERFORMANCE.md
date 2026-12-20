@@ -2,6 +2,35 @@
 
 [Build and launch](../../README.md#gemma-quick-start) · [Concurrency measurements](benchmark.csv)
 
+## P4096/O128 on Mac and Intel CPU · December 20, 2026
+
+These are reference-build measurements, not timings of the SALT Core release
+binary. Each host served one fresh, greedy, nonstreaming request with MLX
+affine Q4, W8, B512, no assistant or proof hashing, and manifest recording
+on. Both returned 128 tokens at the cap. Whole tk/s = (4,096 + 128) / HTTP
+seconds, excluding startup. Peak RSS is the sampled sum for the server and
+its descendants (80 ms polling interval, decimal GB); it may count shared
+pages more than once.
+
+| Host · recipe | NFQ N/F/Q | X ceiling | Expert cap / RSS limit GB | Prefill ms/input | Decode ms/completion | HTTP s | Whole tk/s | Peak RSS GB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| M4 Pro · `mac-metal` | 64/1/4 | 64 | 1 / 4.5 | 31.243 | 127.172 | 144.573 | 29.217 | 4.076 |
+| Intel c6i.2xlarge · `ec2` | 32/1/4 | 32 | 6 / 14 | 233.850 | 381.117 | 1007.480 | 4.193 | 8.307 |
+
+Both used CTX5120 with a 629,145,600-byte hybrid KV allocation, a 1 GB KV
+budget, no cached prompt rows and DPR off. NFQ and X describe configuration,
+not executed block widths. Both traces recorded 129 single-row decode-phase
+executions including the synthetic close. Phase rates come from the original
+server timing record, not the replay or the decode-only trace. Prompt IDs,
+output IDs and text matched across hosts; final position was 4,225. This is
+observable agreement, not a comparison of KV or full-state bytes.
+
+The first Intel request hit the default 900 s server deadline (HTTP 500).
+The same binary, recipe and request completed with `--gemma-timeout-s 3600`
+and a 3,700 s client timeout. PREFILL alone took 957.848 s on the retry.
+The table excludes the failed attempt and the separate keyed replay. Changing
+the client timeout alone does not extend the server deadline.
+
 ## Long-request checks · December 20, 2026
 
 DGX Spark GB10 full-resident `spark`, MLX affine Q4, W8, NFQ 48/1/4,
