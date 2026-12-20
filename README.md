@@ -82,6 +82,24 @@ A source or recipe appearing in the tree is not universal certification for ever
 context, prompt, host, or backend. Runtime admission is defined by authenticated
 artifacts and the selected model recipe.
 
+## Long requests on CPU
+
+On an Intel EC2 c6i.2xlarge, a 4,096-token prompt and 128-token reply took
+**1,007.480 s for Gemma 4** and **946.276 s for Qwen4**. These are single
+reference-build HTTP measurements, not SALT Core release timings. Both
+matched their respective M4 Pro outputs. See the [Gemma 4 report](models/gemma4-26b-a4b/PERFORMANCE.md)
+and [Qwen4 report](models/qwen4-35b-a3b/PERFORMANCE.md) for settings, phase
+rates, memory limits and the initial Gemma timeout.
+
+- **Gemma 4:** build without CUDA on Linux and select `SALT_GEMMA_PLATFORM_RECIPE=ec2`.
+  For this workload set `--gemma-context-tokens 5120` in the launch array below
+  and append `--gemma-timeout-s 3600`. Set the HTTP client timeout higher
+  (3,700 s in the test). The default 900 s was shorter than PREFILL alone.
+- **Qwen4:** use the CPU whole-prompt build with `QWEN4_CONTEXT=17408`,
+  `QWEN4_PREFILL_B=512`, `QWEN4_BANK_POLICY=whole-prompt` and `QWEN4_METAL=0`.
+  This capacity selects the longer native reply deadline; it does not
+  increase the number of input tokens.
+
 ## Serving benchmarks
 
 One fresh, single-client greedy HTTP request per profile, eight workers,
