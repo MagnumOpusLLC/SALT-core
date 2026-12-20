@@ -27,6 +27,8 @@ b67850199382787593fde98f09cb9389980d8b82c5228628d192ec715d685f99  include/salt/t
 f59ac647c061d0b12e7ed808f42f6923a72f7fa14c22780b8f9bc585dd1377d6  include/salt/tokenizer.h
 ffc4624eb4633245acc274586a1e94afce64d1dd04d383d2c0ad7e46b2124200  include/salt/tokenizer_span.h
 aa071328bab81851c946e38701ffdee355a725356c7908c7558ef42e40059d47  models/gemma4-26b-a4b/authenticate_mtp.py
+d6322f0a9ffcd12089ba5c9b22eb59a44a38655571ce3976d514355d773d2f61  models/gemma4-26b-a4b/configs/mac-m5/engine.config
+192fa2e3234ac2bf57e4f8be42afa93327f076ff1a43b41d5ef30cb83f316341  models/gemma4-26b-a4b/configs/mac-m5-cpu4/engine.config
 b976164c1609cde22bacc16c327d1d2a97106628040d5fb13a651495fef99b98  models/gemma4-26b-a4b/configs/mac-metal/engine.config
 df61c08d63203a3c2fe163ff0b307b183f5f009c5118e3930aabf1a6a0337fe2  models/gemma4-26b-a4b/configs/spark/engine.config
 7808f054ca4cfbf62895f3b58be68ddcd10a7b3fadb56cc488408ea1062df444  models/gemma4-26b-a4b/kv-cache-compat-projection.json

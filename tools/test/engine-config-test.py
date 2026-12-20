@@ -240,7 +240,7 @@ def test_gemma_platform_recipes():
     }
     for recipe in (
         "mac", "ec2", "spark", "spark-hmm", "spark-hmm-vision",
-        "mac-metal", "rocm",
+        "mac-metal", "mac-m5", "mac-m5-cpu4", "rocm",
     ):
         text = (model_dir / "configs" / recipe / "engine.config").read_text()
         present = {
@@ -359,6 +359,14 @@ def test_gemma_platform_recipes():
     }
     assert metal["SALT_TARGET_KV_WARMUP_ROWS"] == "512", metal
     assert metal["SALT_TARGET_WARM_X"] == "4", metal
+    for recipe, workers in (("mac-m5", "4"), ("mac-m5-cpu4", "8")):
+        m5 = load_engine_config(
+            str(ROOT / "engine.config"), model_dir=model_dir, recipe=recipe,
+        )
+        assert m5 == dict(metal, SALT_GEMMA_PLATFORM_RECIPE=recipe,
+                          SALT_ATTN_THREADS="4", SALT_TARGET_AREA_WORKERS=workers), recipe
+        engine_config.validate_gemma_residency_config(m5)
+        engine_config.validate_gemma_target_route_config(m5)
     spark = load_engine_config(
         str(ROOT / "engine.config"), model_dir=model_dir, recipe="spark",
     )
