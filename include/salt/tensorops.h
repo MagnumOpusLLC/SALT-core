@@ -133,6 +133,40 @@ typedef enum SaltTensorGraphStatus {
     SALT_TENSOR_GRAPH_CANCELLED = 5
 } SaltTensorGraphStatus;
 
+/* Optional physical realization of one canonical ordered reduction. REFERENCE
+ * keeps the caller's scalar recurrence. ORDERED_LEDGER permits independent
+ * rounded term production into fixed index seats, but the single consumer must
+ * still visit every term in ascending order with the reference add/bitmath.
+ * This descriptor owns no arithmetic, resource, scheduler, or allocation. */
+typedef enum SaltTensorOrderedReductionRealization {
+    SALT_TENSOR_ORDERED_REDUCTION_REFERENCE = 0,
+    SALT_TENSOR_ORDERED_REDUCTION_LEDGER = 1
+} SaltTensorOrderedReductionRealization;
+
+typedef struct SaltTensorOrderedReductionDesc {
+    SaltTensorOrderedReductionRealization realization;
+    uint32_t sequence_count;
+    uint32_t term_count;
+    uint32_t tile_terms;
+    uint32_t producer_width;
+    uint32_t term_bytes;
+} SaltTensorOrderedReductionDesc;
+
+typedef struct SaltTensorOrderedReductionPlan {
+    SaltTensorOrderedReductionRealization realization;
+    uint32_t sequence_count;
+    uint32_t term_count;
+    uint32_t tile_terms;
+    uint32_t producer_width;
+    uint32_t term_bytes;
+    size_t scratch_bytes;
+    int ready;
+} SaltTensorOrderedReductionPlan;
+
+int salt_tensor_ordered_reduction_compile(
+    SaltTensorOrderedReductionPlan *plan,
+    const SaltTensorOrderedReductionDesc *descriptor);
+
 /* Runtime state is bound to the engine's existing fixed-capacity area
  * frontier. One frontier task corresponds to one immutable graph node and
  * retains its generation, operation range, and state across resource yield.

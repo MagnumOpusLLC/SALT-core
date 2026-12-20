@@ -12,11 +12,13 @@
 
 #include "inference.h"
 #include "gemma4_text.h"
+#include "state_contract_observer.h"
 #include "gemma4_operation.h"
 #include "gemma4_vision.h"
 #include "salt/dpr.h"
 #include "salt/dpr_stats.h"
 #include "salt/dpr_store.h"
+#include "salt/manifest.h"
 #include "salt/sampling.h"
 #include "salt/model.h"
 #include "salt/salt.h"
@@ -84,6 +86,8 @@ static int g_proof_state = 0;
 static int g_process_proof_state = 0;
 static SaltDprMode g_dpr_mode = SALT_DPR_OFF;
 static const char *g_dpr_root = NULL;
+static const char *g_state_contract_path = NULL;
+static uint32_t g_state_contract_mode = 0;
 static uint64_t g_dpr_current_kv_bytes = 0;
 static uint64_t g_dpr_additive_bytes = 0;
 static uint64_t g_dpr_serial_ns = 0;
@@ -166,6 +170,33 @@ static int fill_state_digests(const SaltGemma4Text *model,
     if (!g_proof_state) return 0;
     return fill_state_digests_required(
         model, state_sha256, facts_sha256);
+}
+
+static int state_contract_dump(SaltGemma4Text *model) {
+    const uint8_t *bytes = NULL;
+    size_t byte_count = 0, written = 0;
+    int valid = 0, fd = -1, rc = -1;
+    if (!g_state_contract_path) return 0;
+    if (!model || salt_gemma4_text_state_contract_end_request(
+            model, &bytes, &byte_count, &valid) != 0 ||
+        !bytes || byte_count == 0)
+        return -1;
+    fd = open(g_state_contract_path,
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    while (written < byte_count) {
+        ssize_t count = write(fd, bytes + written, byte_count - written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) goto done;
+        written += (size_t)count;
+    }
+    if (fsync(fd) != 0) goto done;
+    rc = valid ? 0 : -1;
+done:
+    if (close(fd) != 0) rc = -1;
+    if (rc != 0 && written != byte_count)
+        (void)unlink(g_state_contract_path);
+    return rc;
 }
 
 typedef struct G4CommitRecord {
@@ -1451,7 +1482,15 @@ static uint64_t scheduler_clock(void *opaque) {
 
 static int scheduler_step(void *opaque, int32_t token, float *logits) {
     G4SchedulerAdapter *a = (G4SchedulerAdapter *)opaque;
-    return salt_gemma4_text_step(a->model, token, logits);
+    int observed = 0;
+    int rc;
+    if (salt_gemma4_text_state_contract_enabled(a->model))
+        observed = salt_gemma4_text_state_contract_begin_step(
+            a->model, token, logits) == 0;
+    rc = salt_gemma4_text_step(a->model, token, logits);
+    if (rc == 0 && observed)
+        (void)salt_gemma4_text_state_contract_finish_step(a->model, token);
+    return rc;
 }
 
 static int scheduler_emit(void *opaque, uint32_t count, int32_t token, int stop) {
@@ -1675,6 +1714,7 @@ static int serve_loop(SaltGemma4Text *text_model,
     SaltDprExpertCoverageLedger hot_route_ledger = {0};
     SaltDprAttentionPlan hot_route_candidate;
     int hot_route_observer_active = 0;
+    int state_contract_request_active = 0;
     SaltDprMentorFamily *dpr_mentor_family_slots = NULL;
     uint32_t *dpr_mentor_family_next = NULL;
     uint32_t *dpr_mentor_family_buckets = NULL;
@@ -2022,6 +2062,7 @@ static int serve_loop(SaltGemma4Text *text_model,
         uint8_t dpr_prefill_source[32] = {0};
         uint8_t dpr_qa_key[32] = {0};
         memset(&g_dpr_waterfall, 0, sizeof g_dpr_waterfall);
+        state_contract_request_active = 0;
         g_proof_state = g_process_proof_state;
 
         if (!strcmp(header, "SALT_GEMMA4_DRAIN_V2\n")) {
@@ -2554,6 +2595,10 @@ static int serve_loop(SaltGemma4Text *text_model,
                     dpr_prefill_source, dpr_qa_key) != 0)
                 goto done;
         }
+        if (g_state_contract_path &&
+            salt_gemma4_text_state_contract_begin_request(
+                text_model, prompt_ids + input_prefix, prefill_count) == 0)
+            state_contract_request_active = 1;
         if (salt_mem_snapshot(&memory_snapshot) != 0 ||
             emit_memory(request_id, "after_prefill", &memory_snapshot) != 0) {
             emit_fatal(request_id, "memory", "memory snapshot failed");
@@ -2632,6 +2677,11 @@ static int serve_loop(SaltGemma4Text *text_model,
             goto done;
         }
         synthetic_close = scheduler.result.synthetic_close;
+        if (state_contract_request_active) {
+            if (state_contract_dump(text_model) != 0)
+                fputs("gemma4 state-contract dump invalid or failed\n", stderr);
+            state_contract_request_active = 0;
+        }
         if (hot_route_observer_active) {
             int plan_rc;
             if (salt_gemma4_text_route_observer_end(text_model) != 0) {
@@ -2701,10 +2751,16 @@ static int serve_loop(SaltGemma4Text *text_model,
         scheduler.record = &journal[journal_count - 1];
         if (salt_text_scheduler_publish(scheduler.controller, &scheduler.result) != 0)
             goto done;
+        (void)salt_manifest_dump();
     }
     if (feof(stdin)) rc = 0;
 
 done:
+    (void)salt_manifest_dump();
+    if (state_contract_request_active) {
+        (void)state_contract_dump(text_model);
+        state_contract_request_active = 0;
+    }
     if (scheduler.controller && scheduler.controller->schedule_active)
         salt_text_scheduler_abort(scheduler.controller);
     g_hot_route_ready = 0;
@@ -2780,6 +2836,19 @@ int salt_gemma4_inference_main(int argc, char **argv) {
     SaltGemma4Vision *vision_model = NULL;
     const SaltModelDesc *model_desc = NULL;
     char error[256] = {0};
+    const char *state_contract_mode =
+        getenv("SALT_GEMMA_STATE_CONTRACT_MODE");
+    g_state_contract_path = getenv("SALT_GEMMA_STATE_CONTRACT_PATH");
+    if ((g_state_contract_path == NULL) != (state_contract_mode == NULL) ||
+        (g_state_contract_path &&
+         (g_state_contract_path[0] != '/' || !g_state_contract_path[1])) ||
+        (state_contract_mode && strcmp(state_contract_mode, "calibration") &&
+         strcmp(state_contract_mode, "runway")))
+        goto bad_args;
+    if (g_state_contract_path)
+        g_state_contract_mode = !strcmp(state_contract_mode, "runway")
+            ? G4_STATE_CONTRACT_RUNWAY
+            : G4_STATE_CONTRACT_CALIBRATION;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--serve-v2")) {
@@ -2907,6 +2976,12 @@ int salt_gemma4_inference_main(int argc, char **argv) {
             goto done;
         }
         g_mindset_end = shared_position;
+    }
+    if (g_state_contract_path &&
+        salt_gemma4_text_state_contract_enable(
+            text_model, g_state_contract_mode) != 0) {
+        fputs("gemma4 persistent server: state-contract setup failed\n", stderr);
+        goto done;
     }
     exit_code = serve_loop(text_model, vision_model);
     goto done;

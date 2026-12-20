@@ -1,6 +1,7 @@
 #include "salt/text_verify.h"
 #include "salt/attn.h"
 #include "salt/bitmath.h"
+#include "salt/manifest.h"
 #include "text_verify_internal.h"
 
 #include <limits.h>
@@ -2506,15 +2507,21 @@ static int cpu_interpret_nodes(SaltTextVerifyCpuContext *context,
         };
         SaltTensorHostGraphResult graph_result;
         int graph_rc;
+        uint64_t graph_begin;
         if (!context->parallel_run || !context->parallel_context ||
             context->parallel_workers == 0 || context->parallel_workers > 32u)
             return -1;
         context->coalescing_enabled = 0;
         context->graph_workers = context->parallel_workers;
         context->stats.cpu_graph_sessions = 1u;
+        graph_begin = salt_manifest_now_ns();
         graph_rc = salt_tensor_host_graph_execute(
             &context->graph_state, &callbacks, context, context->graph_workers,
             context->parallel_run, context->parallel_context, &graph_result);
+        salt_manifest_record(SALT_MANIFEST_EVENT_EXTENT, 0u, 0u,
+            0u, program->dispatch.cell_count, UINT32_MAX, 0u, graph_rc,
+            graph_begin, salt_manifest_now_ns(), 0u,
+            graph_result.nodes_executed);
         context->graph_workers = 0u;
         context->stats.cpu_graph_nodes = graph_result.nodes_executed;
         context->stats.cpu_graph_spans = graph_result.spans_executed;
@@ -2563,9 +2570,14 @@ static int cpu_interpret_nodes(SaltTextVerifyCpuContext *context,
                 continue;
             }
         }
-        uint64_t cell_started = context->profile_enabled ? cpu_now_ns() : 0;
-        if (cpu_dispatch_cell(context, cell, source, tokens, rows,
-                active_cpu) != 0) {
+        uint64_t cell_started = salt_manifest_now_ns();
+        int cell_status = cpu_dispatch_cell(
+            context, cell, source, tokens, rows, active_cpu);
+        uint64_t cell_ended = salt_manifest_now_ns();
+        salt_manifest_record(SALT_MANIFEST_EVENT_CPU_CELL, 0u, 0u,
+            index, active_cpu.count, cell->layer, (uint32_t)cell->kind,
+            cell_status, cell_started, cell_ended, 0u, active_cpu.first);
+        if (cell_status != 0) {
             fprintf(stderr,
                 "SALT_TEXT_CPU_CELL_FAIL index=%u kind=%d layer=%u "
                 "unit=%d first=%u count=%u dependency=%u completion=%u\n",
@@ -2576,8 +2588,11 @@ static int cpu_interpret_nodes(SaltTextVerifyCpuContext *context,
         }
         if (context->profile_enabled &&
             (uint32_t)cell->kind < SALT_TEXT_EXECUTION_CELL_KIND_COUNT) {
-            cpu_add_elapsed(&context->stats.cpu_target_cell_ns[cell->kind],
-                            cell_started);
+            if (cell_ended >= cell_started &&
+                UINT64_MAX - context->stats.cpu_target_cell_ns[cell->kind] >=
+                    cell_ended - cell_started)
+                context->stats.cpu_target_cell_ns[cell->kind] +=
+                    cell_ended - cell_started;
             context->stats.cpu_target_cell_calls[cell->kind]++;
         }
         if (cell->completion_epoch > epoch) epoch = cell->completion_epoch;
@@ -2754,11 +2769,17 @@ static int cpu_interpret(SaltTextVerifyCpuContext *context,
     CpuInterpretCall call = {context, source, tokens, rows, output_rows};
     if (context->collective_enabled) {
         SaltTensorHostGraphResult result;
+        uint64_t collective_begin;
         context->collective_output_rows = output_rows;
         context->coalescing_enabled = 0;
+        collective_begin = salt_manifest_now_ns();
         int rc = salt_tensor_host_graph_collective_execute(&context->graph_state,
             context->program->dispatch.cell_count, cpu_collective_cell, context,
             context->parallel_workers, context->parallel_run, context->parallel_context, &result);
+        salt_manifest_record(SALT_MANIFEST_EVENT_EXTENT, 0u, 0u,
+            0u, context->program->dispatch.cell_count, UINT32_MAX, 0u, rc,
+            collective_begin, salt_manifest_now_ns(), 0u,
+            result.nodes_executed);
         context->stats.cpu_graph_sessions = 1u;
         context->stats.cpu_graph_nodes = result.nodes_executed;
         context->stats.cpu_graph_barriers = result.internal_barriers;
@@ -2778,6 +2799,7 @@ static int cpu_submit_output(void *opaque, const SaltTextVerifyProgram *program,
         (SaltTextVerifyCpuContext *)opaque;
     uint64_t clear_started, setup_started;
     uint32_t score_rows;
+    uint32_t manifest_execution = salt_manifest_current_execution();
     if (!context || !context->ready || context->program != program ||
         context->assignment_plan.program != program ||
         context->assignment_plan.execution_class != SALT_TEXT_EXECUTION_CPU_ONLY ||
@@ -2798,6 +2820,10 @@ static int cpu_submit_output(void *opaque, const SaltTextVerifyProgram *program,
             context->touched_spans, context->touched_span_count,
             &context->stats.canonical_clear_bytes) != 0)
         return -1;
+    if (manifest_execution == 0u)
+        manifest_execution = salt_manifest_execution_begin(
+            SALT_MANIFEST_PHASE_TARGET, generation, source_position,
+            candidate_count, output_rows, SALT_MANIFEST_BACKEND_CPU);
     if (context->profile_enabled)
         cpu_add_elapsed(&context->stats.cpu_target_clear_ns, clear_started);
     setup_started = context->profile_enabled ? cpu_now_ns() : 0;
@@ -2824,8 +2850,12 @@ static int cpu_submit_output(void *opaque, const SaltTextVerifyProgram *program,
         cpu_add_elapsed(&context->stats.cpu_target_setup_ns, setup_started);
     if (cpu_interpret(context, source_position,
             (const int32_t *)(const void *)(context->arena +
-                program->layout.candidate_token_ids), candidate_count, output_rows) != 0)
+                program->layout.candidate_token_ids), candidate_count,
+            output_rows) != 0) {
+        salt_manifest_execution_end(manifest_execution, -1,
+            source_position, 0u, &context->stats);
         return -1;
+    }
     return 0;
 }
 
@@ -2847,6 +2877,7 @@ static int cpu_submit_frontier(
     uint32_t *parents, *depths;
     uint64_t clear_started, setup_started;
     uint32_t maximum_depth = 0, score_rows;
+    uint32_t manifest_execution = salt_manifest_current_execution();
     if (!context || !context->ready || context->program != program ||
         context->assignment_plan.program != program ||
         context->assignment_plan.execution_class != SALT_TEXT_EXECUTION_CPU_ONLY ||
@@ -2870,6 +2901,11 @@ static int cpu_submit_frontier(
             context->touched_spans, context->touched_span_count,
             &context->stats.canonical_clear_bytes) != 0)
         return -1;
+    if (manifest_execution == 0u)
+        manifest_execution = salt_manifest_execution_begin(
+            SALT_MANIFEST_PHASE_TARGET, frontier->generation,
+            source_position, frontier->node_count, frontier->node_count,
+            SALT_MANIFEST_BACKEND_CPU);
     if (context->profile_enabled)
         cpu_add_elapsed(&context->stats.cpu_target_clear_ns, clear_started);
     setup_started = context->profile_enabled ? cpu_now_ns() : 0;
@@ -2906,8 +2942,13 @@ static int cpu_submit_frontier(
         (uint64_t)frontier->node_count * program->vocabulary * sizeof(float);
     if (context->profile_enabled)
         cpu_add_elapsed(&context->stats.cpu_target_setup_ns, setup_started);
-    return cpu_interpret(
-        context, source_position, tokens, frontier->node_count, frontier->node_count);
+    int rc = cpu_interpret(
+        context, source_position, tokens, frontier->node_count,
+        frontier->node_count);
+    if (rc != 0)
+        salt_manifest_execution_end(manifest_execution, -1,
+            source_position, 0u, &context->stats);
+    return rc;
 }
 
 static int cpu_finish(void *opaque, const SaltTextVerifyProgram *program,
@@ -2924,6 +2965,9 @@ static int cpu_finish(void *opaque, const SaltTextVerifyProgram *program,
     view->canonical_bytes = program->layout.total_bytes;
     *stats = context->stats;
     context->finished = 1;
+    salt_manifest_execution_end(salt_manifest_current_execution(), 0,
+        context->submitted_source_position + context->submitted_candidates,
+        0u, &context->stats);
     return 0;
 }
 
@@ -2992,6 +3036,9 @@ int salt_text_verify_cpu_executor_init(SaltTextVerifyExecutor *executor,
         context->assignment_plan.program != context->program ||
         context->assignment_plan.execution_class !=
             SALT_TEXT_EXECUTION_CPU_ONLY)
+        return -1;
+    if (salt_manifest_bind_text_program(
+            context->program, SALT_MANIFEST_BACKEND_CPU) != 0)
         return -1;
     memset(&built, 0, sizeof built);
     built.program = context->program;

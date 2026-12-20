@@ -72,7 +72,7 @@ HDR = include/salt/salt.h include/salt/kernels.h include/salt/moe.h \
       include/salt/simd.h include/salt/attn.h include/salt/head.h \
       include/salt/attn_batch.h include/salt/moe_group.h \
       include/salt/text_exec.h include/salt/area_scan.h include/salt/tensorops.h \
-      include/salt/text_verify.h include/salt/text_token.h \
+      include/salt/text_verify.h include/salt/text_token.h include/salt/manifest.h \
       include/salt/tokenizer.h include/salt/bitmath.h \
       include/salt/dpr.h include/salt/dpr_store.h include/salt/dpr_stats.h \
       include/salt/layer.h \
@@ -94,7 +94,7 @@ QWEN36_MODEL_HDR = models/qwen36/attn.h models/qwen36/deltachunk.h
 SRC = src/cfg.c src/st.c src/trunk.c src/cache.c src/router.c src/mem.c \
       src/kernels.c src/simd.c src/attn.c \
       src/attn_batch.c src/moe_group.c src/text_exec.c src/text_token.c \
-      src/area_scan.c src/tensorops.c src/text_verify.c src/text_verify_cpu.c \
+      src/area_scan.c src/tensorops.c src/text_verify.c src/text_verify_cpu.c src/manifest.c \
       src/head.c src/tokenizer.c src/bitmath.c src/sampling.c \
       src/quant.c models/lfm2-24b-a2b/lfm_quant.c src/int2.c \
       $(MODEL_REGISTRY_SRC) src/state.c $(QWEN36_MODEL_SRC) \
@@ -185,7 +185,19 @@ ifeq ($(shell uname),Darwin)
 GEMMA4_GPU_SRC = src/gpu_metal.o
 GEMMA4_GPU_LIBS = $(GPU_LIBS)
 else ifeq ($(CUDA),1)
-GEMMA4_GPU_SRC = src/gpu_cuda.o
+# Model-scoped CUDA translation unit reuses the existing backend kernels.
+GEMMA4_GPU_SRC = models/gemma4-26b-a4b/src/gemma4_mtp_cuda.o
+override GEMMA4_CFLAGS += -DSALT_GEMMA4_CUDA_MTP=1
+# Registered full CUDA only. Set either to 0 for a reference build (-B).
+GEMMA4_CUDA_TRUNK_RANGES ?= 1
+GEMMA4_CUDA_TILED_PREFILL ?= 1
+ifeq ($(GEMMA4_CUDA_TRUNK_RANGES),1)
+override GEMMA4_CFLAGS += -DSALT_CUDA_TRUNK_RANGES=1
+endif
+ifeq ($(GEMMA4_CUDA_TILED_PREFILL),1)
+GEMMA4_GPU_SRC = models/gemma4-26b-a4b/src/gemma4_mtp_cuda_tiled.o
+override GEMMA4_CFLAGS += -DSALT_CUDA_TILED_PREFILL=1
+endif
 GEMMA4_GPU_LIBS = $(GPU_LIBS)
 else ifeq ($(ROCM),1)
 GEMMA4_GPU_SRC = src/gpu_hip.o
@@ -196,10 +208,11 @@ GEMMA4_GPU_LIBS =
 endif
 
 GEMMA4_QA_SRC = models/gemma4-26b-a4b/src/gemma4_text.c \
+		models/gemma4-26b-a4b/src/state_contract_observer.c \
 		models/gemma4-26b-a4b/src/gemma4.c src/tokenizer.c \
 		src/cache.c src/kernels.c src/simd.c src/nvfp4.c $(GEMMA4_GPU_SRC) src/sha256.c \
 		$(MODEL_REGISTRY_SRC) src/state.c src/gpu_resource.c src/mem.c src/attn.c src/attn_batch.c src/moe_group.c src/text_exec.c src/text_token.c \
-		src/area_scan.c src/tensorops.c src/text_verify.c src/text_verify_cpu.c \
+		src/area_scan.c src/tensorops.c src/text_verify.c src/text_verify_cpu.c src/manifest.c \
 		src/bitmath.c src/dpr.c
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1
 GEMMA4_QA_SRC += src/gpu_residency.c
@@ -219,11 +232,12 @@ gemma4-vision-qa: tools/gemma4-vision-qa.c $(GEMMA4_VISION_QA_SRC) $(HDR)
 		$(GEMMA4_VISION_QA_SRC) -lm $(VISION_LIBS) $(GEMMA4_GPU_LIBS)
 
 GEMMA4_MULTIMODAL_QA_SRC = models/gemma4-26b-a4b/src/gemma4_text.c \
+		models/gemma4-26b-a4b/src/state_contract_observer.c \
 		models/gemma4-26b-a4b/src/gemma4_vision.c \
 		models/gemma4-26b-a4b/src/gemma4.c src/tokenizer.c src/cache.c src/kernels.c src/simd.c \
 		src/nvfp4.c $(GEMMA4_GPU_SRC) src/sha256.c $(MODEL_REGISTRY_SRC) src/state.c src/gpu_resource.c \
 		src/attn.c src/attn_batch.c \
-		src/moe_group.c src/text_exec.c src/text_token.c src/area_scan.c src/tensorops.c src/text_verify.c src/text_verify_cpu.c \
+		src/moe_group.c src/text_exec.c src/text_token.c src/area_scan.c src/tensorops.c src/text_verify.c src/text_verify_cpu.c src/manifest.c \
 		src/bitmath.c src/mem.c src/dpr.c src/dpr_store.c \
 		src/dpr_stats.c src/sampling.c
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1
@@ -284,7 +298,8 @@ gemma4-server-state-fixture: $(GEMMA4_SERVER_SRC) \
 		models/gemma4-26b-a4b/src/gemma4_vision.h include/salt/model.h include/salt/state.h \
 		include/salt/dpr.h include/salt/dpr_store.h include/salt/dpr_stats.h \
 		$(MODEL_REGISTRY_SRC) src/state.c src/dpr.c src/dpr_store.c src/dpr_stats.c \
-		src/mem.c src/sha256.c src/sampling.c src/bitmath.c include/salt/sampling.h
+		src/mem.c src/sha256.c src/sampling.c src/bitmath.c src/manifest.c \
+		include/salt/sampling.h include/salt/manifest.h
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1
 ifeq (0,1)
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_END v1
@@ -293,7 +308,7 @@ ifeq (0,1)
 		$(INC) -o $@ $(GEMMA4_SERVER_SRC) \
 		tools/test/gemma4-server-state-stub.c $(MODEL_REGISTRY_SRC) src/state.c \
 		src/dpr.c src/dpr_store.c src/dpr_stats.c src/mem.c src/sha256.c \
-		src/sampling.c src/bitmath.c -lm
+		src/sampling.c src/bitmath.c src/manifest.c -lm
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1
 else
 	$(CC) $(GEMMA4_CFLAGS) \
@@ -301,7 +316,8 @@ else
 		$(INC) -o $@ $(GEMMA4_SERVER_SRC) \
 		tools/test/gemma4-server-state-stub.c $(MODEL_REGISTRY_SRC) src/state.c \
 		src/dpr.c src/dpr_store.c src/dpr_stats.c src/mem.c src/sha256.c \
-		src/sampling.c src/bitmath.c src/text_verify.c src/area_scan.c src/tensorops.c -lm
+		src/sampling.c src/bitmath.c src/text_verify.c src/area_scan.c src/tensorops.c \
+		src/manifest.c -lm
 endif
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_END v1
 
@@ -384,7 +400,7 @@ test-gemma4-mindset-kv:
 		models/gemma4-26b-a4b/src/gemma4.c src/tokenizer.c src/cache.c src/kernels.c src/simd.c \
 		src/nvfp4.c src/gpu_stub.c src/sha256.c $(MODEL_REGISTRY_SRC) \
 		src/gpu_resource.c src/mem.c src/attn.c src/attn_batch.c \
-		src/moe_group.c src/text_exec.c src/bitmath.c src/dpr.c -lm
+		src/moe_group.c src/text_exec.c src/tensorops.c src/area_scan.c src/bitmath.c src/dpr.c -lm
 	/tmp/salt-gemma4-mindset-kv-test
 
 TEXT_VERIFY_CFLAGS := -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
@@ -399,8 +415,10 @@ test-text-verify:
 		-o /tmp/salt-text-verify.o
 	$(CC) $(TEXT_VERIFY_CFLAGS) $(INC) -c src/text_verify_cpu.c \
 		-o /tmp/salt-text-verify-cpu.o
+	$(CC) $(TEXT_VERIFY_CFLAGS) $(INC) -c src/manifest.c \
+		-o /tmp/salt-manifest.o
 	@if nm -u /tmp/salt-area-scan.o /tmp/salt-tensorops.o /tmp/salt-text-verify.o \
-		/tmp/salt-text-verify-cpu.o | \
+		/tmp/salt-text-verify-cpu.o /tmp/salt-manifest.o | \
 		grep -E ' (malloc|calloc|realloc|free|aligned_alloc|posix_memalign)$$' \
 		>/dev/null; then \
 		echo "text verify allocation-symbol scan: FAIL"; exit 1; \
@@ -412,18 +430,18 @@ ifeq (0,1)
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_END v1
 	$(CC) $(TEXT_VERIFY_CFLAGS) $(INC) -o /tmp/salt-text-verify-test \
 		tests/test_text_verify.c /tmp/salt-area-scan.o /tmp/salt-tensorops.o /tmp/salt-text-verify.o \
-		/tmp/salt-text-verify-cpu.o \
+		/tmp/salt-text-verify-cpu.o /tmp/salt-manifest.o \
 		src/attn.c src/kernels.c src/simd.c src/gpu_stub.c src/bitmath.c -lm
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1
 else
 	$(CC) $(TEXT_VERIFY_CFLAGS) $(INC) -o /tmp/salt-text-verify-test \
 		tests/test_text_verify.c /tmp/salt-area-scan.o /tmp/salt-tensorops.o /tmp/salt-text-verify.o \
-		/tmp/salt-text-verify-cpu.o \
+		/tmp/salt-text-verify-cpu.o /tmp/salt-manifest.o \
 		src/attn.c src/kernels.c src/simd.c src/gpu_stub.c src/bitmath.c \
 		src/sampling.c src/dpr.c src/dpr_store.c src/dpr_stats.c src/sha256.c -lm
 endif
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_END v1
-	/tmp/salt-text-verify-test
+	SALT_TEXT_MANIFEST_DUMP=/dev/null /tmp/salt-text-verify-test
 
 test-text-token:
 	$(CC) $(TEXT_VERIFY_CFLAGS) $(INC) -c src/text_token.c \
@@ -436,8 +454,8 @@ test-text-token:
 		echo "text token allocation-symbol scan: PASS"; \
 	fi
 	$(CC) $(TEXT_VERIFY_CFLAGS) $(INC) -o /tmp/salt-text-token-test \
-		tests/test_text_token.c /tmp/salt-text-token.o src/tensorops.c -lm
-	/tmp/salt-text-token-test
+		tests/test_text_token.c /tmp/salt-text-token.o src/tensorops.c src/manifest.c -lm
+	SALT_TEXT_MANIFEST_DUMP=/dev/null /tmp/salt-text-token-test
 
 test-wfq-pool: $(GPU_OBJ)
 	$(CC) $(CFLAGS) $(INC) -o /tmp/salt-wfq-pool-test \
@@ -452,7 +470,7 @@ test-q4-nparallel:
 
 test-gemma4-phase4: test-text-verify test-text-token test-wfq-pool test-q4-nparallel
 	$(CC) $(GEMMA4_CFLAGS) $(INC) -o /tmp/salt-text-exec-control-test \
-		tests/test_text_exec.c src/text_exec.c
+		tests/test_text_exec.c src/text_exec.c src/tensorops.c src/area_scan.c -lm
 	/tmp/salt-text-exec-control-test
 	$(CC) $(GEMMA4_CFLAGS) $(INC) -o /tmp/salt-state-control-test \
 		tools/test/state-control-test.c $(MODEL_REGISTRY_SRC) src/state.c -lm
@@ -593,7 +611,14 @@ salt-gpu.metallib: tools/build-metal-library.py src/gpu_metal.m \
                    src/gpu_metal_ops_source.h
 	python3 tools/build-metal-library.py --output $@
 
-src/gpu_cuda.o: src/gpu_cuda.cu include/salt/gpu.h include/salt/gpu_resource.h
+models/gemma4-26b-a4b/src/gemma4_mtp_cuda_tiled.o: override NVCC += -DSALT_CUDA_TILED_PREFILL=1
+models/gemma4-26b-a4b/src/gemma4_mtp_cuda.o models/gemma4-26b-a4b/src/gemma4_mtp_cuda_tiled.o: \
+        models/gemma4-26b-a4b/src/gemma4_mtp_cuda.cu models/gemma4-26b-a4b/src/gemma4_mtp_cuda.h \
+        src/gpu_cuda.cu src/gpu_cuda_text_kv.cuh src/gpu_cuda_ranges.h src/gpu_cuda_prefill.cuh $(HDR)
+	$(NVCC) -O2 -std=c++14 -arch=$(CUDA_ARCH) --fmad=false \
+		-Xcompiler=-ffp-contract=off $(INC) -c $< -o $@
+
+src/gpu_cuda.o: src/gpu_cuda.cu src/gpu_cuda_ranges.h include/salt/gpu.h include/salt/gpu_resource.h
 	$(NVCC) -O2 -std=c++14 -arch=$(CUDA_ARCH) --fmad=false \
 		-Xcompiler=-ffp-contract=off $(INC) -c src/gpu_cuda.cu -o src/gpu_cuda.o
 
@@ -602,7 +627,8 @@ src/gpu_hip.o: src/gpu_hip.cpp include/salt/gpu.h include/salt/gpu_resource.h
 		$(INC) -c src/gpu_hip.cpp -o src/gpu_hip.o
 
 CUDA_TEXT_SUPPORT_OBJS := /tmp/salt-gpu-cuda-area-scan.o \
-	/tmp/salt-gpu-cuda-tensorops.o /tmp/salt-gpu-cuda-text-verify.o
+	/tmp/salt-gpu-cuda-tensorops.o /tmp/salt-gpu-cuda-text-verify.o \
+	/tmp/salt-gpu-cuda-manifest.o
 
 /tmp/salt-gpu-cuda-area-scan.o: src/area_scan.c
 	$(CC) $(GEMMA4_CFLAGS) $(INC) -c $< -o $@
@@ -613,8 +639,12 @@ CUDA_TEXT_SUPPORT_OBJS := /tmp/salt-gpu-cuda-area-scan.o \
 /tmp/salt-gpu-cuda-text-verify.o: src/text_verify.c
 	$(CC) $(GEMMA4_CFLAGS) $(INC) -c $< -o $@
 
+/tmp/salt-gpu-cuda-manifest.o: src/manifest.c
+	$(CC) $(GEMMA4_CFLAGS) $(INC) -c $< -o $@
+
 ROCM_TEXT_SUPPORT_OBJS := /tmp/salt-gpu-rocm-area-scan.o \
-	/tmp/salt-gpu-rocm-tensorops.o /tmp/salt-gpu-rocm-text-verify.o
+	/tmp/salt-gpu-rocm-tensorops.o /tmp/salt-gpu-rocm-text-verify.o \
+	/tmp/salt-gpu-rocm-manifest.o
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1
 ROCM_TEXT_SUPPORT_OBJS += /tmp/salt-gpu-rocm-residency.o
 /tmp/salt-gpu-rocm-residency.o: src/gpu_residency.c include/salt/gpu_residency.h
@@ -629,6 +659,9 @@ src/gpu_hip.o: include/salt/gpu_residency.h
 	$(CC) $(filter-out -flto,$(GEMMA4_CFLAGS)) $(INC) -c $< -o $@
 
 /tmp/salt-gpu-rocm-text-verify.o: src/text_verify.c
+	$(CC) $(filter-out -flto,$(GEMMA4_CFLAGS)) $(INC) -c $< -o $@
+
+/tmp/salt-gpu-rocm-manifest.o: src/manifest.c
 	$(CC) $(filter-out -flto,$(GEMMA4_CFLAGS)) $(INC) -c $< -o $@
 
 test-gpu-cuda-exact: src/gpu_cuda.o $(CUDA_TEXT_SUPPORT_OBJS)
@@ -799,7 +832,7 @@ test-gpu-moe-shared: $(GPU_OBJ)
 
 test-gpu-trunk: test-gpu-moe-shared $(GPU_OBJ)
 	$(CC) $(CFLAGS) $(INC) tools/test/gpu-trunk-mapped-test.c \
-		src/trunk.c src/gpu_resource.c src/kernels.c src/simd.c \
+		src/trunk.c src/gpu_resource.c src/kernels.c src/simd.c src/manifest.c \
 		$(filter-out %.m %.mm,$(GPU_SRC)) $(GPU_OBJ) \
 		-lm $(GPU_LIBS) -o /tmp/salt-gpu-trunk-mapped-test
 	/tmp/salt-gpu-trunk-mapped-test
@@ -843,6 +876,9 @@ test-lfm-public:
 		"$$binary"
 
 test-public-smoke: test-lfm-public $(PUBLIC_METAL_TEST)
+	env -u PYTHONPATH "$(GEMMA4_E2E_PYTHON)" tools/test/gemma4-server-launch-policy-test.py
+	env -u PYTHONPATH "$(GEMMA4_E2E_PYTHON)" models/qwen4-35b-a3b/test_setup.py
+	env -u PYTHONPATH "$(GEMMA4_E2E_PYTHON)" models/qwen4-35b-a3b/test_http_capacity.py
 	env -u PYTHONPATH "$(GEMMA4_E2E_PYTHON)" tools/test/engine-config-test.py
 	env -u PYTHONPATH "$(GEMMA4_E2E_PYTHON)" tools/test/gemma4-tools-test.py
 	env -u PYTHONPATH "$(GEMMA4_E2E_PYTHON)" tools/test/gpu-metal-selected-capacity-test.py
@@ -876,7 +912,8 @@ clean:
 		gemma4-qa.build.json gemma4-multimodal-qa.build.json \
 		gemma4-server.build.json gemma4-server-state-fixture \
 		gemma4-dpr-store-fixture gemma4-dpr-edge \
-		pack-trunk make-fixture $(GPU_OBJ) $(METAL_LIB)
+		pack-trunk make-fixture $(GPU_OBJ) $(METAL_LIB) \
+		models/gemma4-26b-a4b/src/gemma4_mtp_cuda.o models/gemma4-26b-a4b/src/gemma4_mtp_cuda_tiled.o
 
 .PHONY: all test test-public-smoke test-lfm-public test-config test-gpu-ledger test-gpu-projection \
 	test-hot-expert-ledger \

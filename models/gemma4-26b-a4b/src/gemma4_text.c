@@ -1,7 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "gemma4_text.h"
+#ifdef SALT_GEMMA4_CUDA_MTP
+#include "gemma4_mtp_cuda.h"
+#include "gpu_cuda_ranges.h"
+#endif
 #include "gemma4.h"
+#include "state_contract_observer.h"
 #include "salt/area_scan.h"
 #include "salt/gpu.h"
 /* SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1 */
@@ -13,6 +18,7 @@
 #include "salt/attn_batch.h"
 #include "salt/bitmath.h"
 #include "salt/kernels.h"
+#include "salt/manifest.h"
 #include "salt/model.h"
 #include "salt/moe_group.h"
 #include "salt/nvfp4.h"
@@ -57,6 +63,23 @@ typedef char G4IntFloatSizeMustMatch[
 ];
 #define G4_CUDA_BATCH_MAX 512
 #define G4_CUDA_HETERO_JOBS 4096
+
+static uint64_t g4_manifest_stage_begin(void) {
+    return salt_manifest_current_execution() != 0u &&
+            salt_manifest_current_phase() == SALT_MANIFEST_PHASE_DECODE
+        ? salt_manifest_now_ns() : 0u;
+}
+
+static uint64_t g4_manifest_stage_end(
+        uint64_t begin_ns, uint32_t layer, uint32_t kind,
+        uint64_t generation, uint64_t value) {
+    uint64_t end_ns;
+    if (begin_ns == 0u) return 0u;
+    end_ns = salt_manifest_now_ns();
+    salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+        0u, 1u, layer, kind, 0, begin_ns, end_ns, generation, value);
+    return end_ns;
+}
 
 #define G4_EXPECTED_BINDINGS 597
 #define G4_TEXT_BINDINGS \
@@ -406,6 +429,22 @@ struct SaltGemma4Text {
     int expert_inflight_slots;
     int expert_peak_inflight_slots;
     SaltGemma4RouteObserver *route_observer;
+    G4StateContractObserver state_contract_observer;
+    void *state_contract_arena;
+    size_t state_contract_arena_bytes;
+    uint32_t state_contract_mode;
+    uint32_t state_contract_phase;
+    uint32_t state_contract_record;
+    uint64_t state_contract_position;
+    uint8_t state_contract_compatibility[32];
+    uint8_t state_contract_initial_state[32];
+    uint8_t state_contract_root[32];
+    int32_t state_contract_previous_2;
+    int32_t state_contract_previous_1;
+    int32_t state_contract_input_token;
+    int state_contract_enabled;
+    int state_contract_request_active;
+    int state_contract_record_active;
     SaltGemma4AttentionPlanLease *attention_plan_lease;
     uint64_t expert_union_fetch_calls;
     uint64_t expert_union_fetch_experts;
@@ -494,6 +533,13 @@ struct SaltGemma4Text {
     SaltTextVerifyProgram text_program;
     SaltTextVerifyCpuContext text_cpu;
     SaltTextVerifyHeterogeneousContext text_gpu;
+#ifdef SALT_GEMMA4_CUDA_MTP
+    G4Mtp mtp;
+#endif
+#ifdef SALT_CUDA_TRUNK_RANGES
+    SaltCudaRange trunk_ranges[3 * (G4_EXPECTED_BINDINGS - G4_BF16_VECTOR_BINDINGS)];
+    size_t trunk_range_count;
+#endif
     SaltTextVerifyExecutor text_executor;
     SaltAreaWfqRuntime target_wfq;
     SaltAreaWfqBranch target_wfq_branches[
@@ -1258,6 +1304,21 @@ static int load_q(SaltGemma4Text *model, int bits, int rows, int cols,
     out->bits = bits;
     out->rows = rows;
     out->cols = cols;
+#ifdef SALT_CUDA_TRUNK_RANGES
+    /* Only the validated static affine components are GPU consumers of
+     * these files. Vectors have their own shared binding; experts use pool. */
+    if (model->full_gpu_intent && !model->gpu_bounded_weights && !model->nvfp4_mode) {
+        size_t n = model->trunk_range_count;
+        if (wfd != sfd || wfd != bfd || n + 3 >
+                sizeof model->trunk_ranges / sizeof model->trunk_ranges[0])
+            return -1;
+        uint32_t id = (uint32_t)(find_map(model, wfd) - model->maps);
+        model->trunk_ranges[n++] = (SaltCudaRange){id, woff, woff + wn};
+        model->trunk_ranges[n++] = (SaltCudaRange){id, soff, soff + sn};
+        model->trunk_ranges[n++] = (SaltCudaRange){id, boff, boff + bn};
+        model->trunk_range_count = n;
+    }
+#endif
     out->weight = (const uint32_t *)weight;
     out->scales = (const uint16_t *)scales;
     out->biases = (const uint16_t *)biases;
@@ -1552,6 +1613,42 @@ const char *salt_gemma4_text_expert_cache_mode(const SaltGemma4Text *model) {
     default: return NULL;
     }
 }
+
+/* GB10 with 4 KiB arm64 Linux pages: a GPU fault on a 64 KiB-aligned
+ * file translation can return data from a different page of that block.
+ * Keep file offset zero one page out of phase with contiguous-PTE groups.
+ * MAP_FIXED replaces only our own inaccessible reservation, never a live
+ * mapping. No extra payload, pinning, or change to logical tensor offsets. */
+static void *g4_map_weight_file(const SaltGemma4Text *model, int fd, size_t bytes) {
+#if defined(__linux__) && defined(__aarch64__) && defined(SALT_GEMMA4_CUDA_MTP)
+    if (model->full_gpu_intent &&
+        model->gpu_weight_addressability == SALT_GPU_WEIGHT_ADDRESS_PAGEABLE &&
+        sysconf(_SC_PAGESIZE) == 4096) {
+        const size_t page = 4096u, group = 65536u;
+        if (!bytes || bytes > SIZE_MAX - group - (page - 1u)) return MAP_FAILED;
+        size_t span = (bytes + page - 1u) & ~(page - 1u);
+        size_t total = span + group;
+        unsigned char *reserve = mmap(NULL, total, PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (reserve == MAP_FAILED) return MAP_FAILED;
+        size_t prefix = (page - (uintptr_t)reserve) & (group - 1u);
+        unsigned char *base = reserve + prefix;
+        if (mmap(base, bytes, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+            munmap(base + span, group - prefix) != 0) {
+            munmap(reserve, total);
+            return MAP_FAILED;
+        }
+        if (prefix && munmap(reserve, prefix) != 0) {
+            munmap(reserve, prefix + span);
+            return MAP_FAILED;
+        }
+        return base;
+    }
+#else
+    (void)model;
+#endif
+    return mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+}
 /* SALT_GEMMA4_PHYSICAL_BUILD_ONLY_END v1 */
 static int add_map(SaltGemma4Text *model, const char *name, int fd,
                    unsigned long long dev, unsigned long long ino,
@@ -1569,7 +1666,7 @@ static int add_map(SaltGemma4Text *model, const char *name, int fd,
         return -1;
     /* Source authority is immutable and retained by fd. A read-only shared
      * view remains zero-copy while avoiding compressed private backing. */
-    void *base = mmap(NULL, (size_t)bytes, PROT_READ, MAP_SHARED, fd, 0);
+    void *base = g4_map_weight_file(model, fd, (size_t)bytes);
     if (base == MAP_FAILED) return -1;
     G4Map *map = &model->maps[model->map_count++];
     memset(map, 0, sizeof *map);
@@ -1613,7 +1710,7 @@ static int add_pool(SaltGemma4Text *model, int fd,
     size_t map_len = model->gpu_bounded_weights && !stable_pageable
         ? G4_POOL_HEADER : (model->full_gpu_intent ? (size_t)bytes
                                                    : G4_POOL_HEADER);
-    void *base = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
+    void *base = g4_map_weight_file(model, fd, map_len);
     if (base == MAP_FAILED) return -1;
     uint64_t header[3];
     memcpy(header, base, sizeof header);
@@ -1735,6 +1832,9 @@ static int init_expert_cache(SaltGemma4Text *model) {
         parse_preload_layers(&preload_mask, &preload_count) != 0 ||
         (preload && (budget_gb < 13 || preload_count != 0)))
         return -1;
+#ifdef SALT_GEMMA4_CUDA_MTP
+    if (model->mtp.path && !preload) return -1;
+#endif
     budget_bytes = (uint64_t)budget_gb * G4_EXPERT_BUDGET_UNIT;
     slots = budget_bytes / (uint64_t)G4_SLOT_BYTES;
     if (slots > count) slots = count;
@@ -2060,6 +2160,220 @@ static int g4_selected_cache_unbind(void *opaque, int slot,
     return salt_gpu_selected_resource_unbind(slot, logical);
 }
 
+#define G4_STATE_CONTRACT_EVENT_PREFILL UINT64_C(1)
+#define G4_STATE_CONTRACT_EVENT_DECODE UINT64_C(2)
+
+static int g4_text_state_contract_write_witness(
+        SaltGemma4Text *model, uint32_t full_seam, const float *values) {
+    uint32_t stored_seam = full_seam;
+    if (!model || !values) return G4_STATE_CONTRACT_ERROR;
+    if (model->state_contract_mode == G4_STATE_CONTRACT_RUNWAY) {
+        switch (full_seam) {
+        case 10u: stored_seam = 0u; break;
+        case 11u: stored_seam = 1u; break;
+        case 22u: stored_seam = 2u; break;
+        case 23u: stored_seam = 3u; break;
+        case 34u: stored_seam = 4u; break;
+        case 35u: stored_seam = 5u; break;
+        case 46u: stored_seam = 6u; break;
+        case 47u: stored_seam = 7u; break;
+        case 58u: stored_seam = 8u; break;
+        case 60u: stored_seam = 9u; break;
+        default: return G4_STATE_CONTRACT_OK;
+        }
+    }
+    return g4_state_contract_write_witness(&model->state_contract_observer,
+        model->state_contract_record, stored_seam, values);
+}
+
+static void g4_text_state_contract_observe(
+        void *opaque, const SaltTextModelObservation *observation) {
+    SaltGemma4Text *model = (SaltGemma4Text *)opaque;
+    int rc = G4_STATE_CONTRACT_OK;
+    if (!model || !model->state_contract_enabled ||
+        !model->state_contract_request_active ||
+        !model->state_contract_record_active)
+        return;
+    if (!observation || model->state_contract_phase != SALT_TEXT_PHASE_DECODE ||
+        observation->source_position != model->state_contract_position ||
+        observation->row_count != 1u || observation->hidden != G4_HIDDEN) {
+        (void)g4_state_contract_note_error(&model->state_contract_observer);
+        return;
+    }
+    if (observation->kind == SALT_TEXT_MODEL_OBSERVE_RESOURCE_PREFIX) {
+        uint32_t layer = observation->layer;
+        if (layer >= G4_LAYERS || observation->topk != G4_TOPK ||
+            !observation->selected_experts || !observation->selected_weights ||
+            !observation->post_attention ||
+            (layer > 0u && !observation->post_layer)) {
+            (void)g4_state_contract_note_error(&model->state_contract_observer);
+            return;
+        }
+        rc = g4_state_contract_write_route(&model->state_contract_observer,
+            model->state_contract_record, layer,
+            observation->selected_experts, observation->selected_weights);
+        if (rc == G4_STATE_CONTRACT_OK)
+            rc = g4_text_state_contract_write_witness(
+                model, layer * 2u,
+                observation->post_attention);
+        if (rc == G4_STATE_CONTRACT_OK && layer > 0u)
+            rc = g4_text_state_contract_write_witness(
+                model, (layer - 1u) * 2u + 1u,
+                observation->post_layer);
+    } else if (observation->kind == SALT_TEXT_MODEL_OBSERVE_FINISH) {
+        if (observation->layer != G4_LAYERS - 1u ||
+            !observation->post_layer || !observation->final_state) {
+            (void)g4_state_contract_note_error(&model->state_contract_observer);
+            return;
+        }
+        rc = g4_text_state_contract_write_witness(model,
+            (G4_LAYERS - 1u) * 2u + 1u, observation->post_layer);
+        if (rc == G4_STATE_CONTRACT_OK)
+            rc = g4_text_state_contract_write_witness(
+                model, G4_LAYERS * 2u,
+                observation->final_state);
+    } else {
+        (void)g4_state_contract_note_error(&model->state_contract_observer);
+        return;
+    }
+    (void)rc;
+}
+
+int salt_gemma4_text_state_contract_enable(
+        SaltGemma4Text *model, uint32_t mode) {
+    size_t bytes;
+    if (!model || model->state_contract_enabled || model->position < 0 ||
+        (mode != G4_STATE_CONTRACT_CALIBRATION &&
+         mode != G4_STATE_CONTRACT_RUNWAY))
+        return -1;
+    bytes = g4_state_contract_required_bytes(mode);
+    if (bytes == 0 || !(model->state_contract_arena = calloc(1u, bytes)) ||
+        salt_sha256_hex_parse(SALT_GEMMA4_KV_COMPAT_SHA256,
+            model->state_contract_compatibility) != 0 ||
+        salt_gemma4_text_state_sha256(
+            model, model->state_contract_initial_state) != 0 ||
+        g4_state_contract_initial_root(
+            model->state_contract_compatibility,
+            model->state_contract_initial_state,
+            model->state_contract_root) != G4_STATE_CONTRACT_OK) {
+        free(model->state_contract_arena);
+        model->state_contract_arena = NULL;
+        return -1;
+    }
+    model->state_contract_arena_bytes = bytes;
+    model->state_contract_mode = mode;
+    model->state_contract_previous_2 = -1;
+    model->state_contract_previous_1 = -1;
+    model->state_contract_record = UINT32_MAX;
+    model->state_contract_enabled = 1;
+    return 0;
+}
+
+int salt_gemma4_text_state_contract_enabled(const SaltGemma4Text *model) {
+    return model && model->state_contract_enabled;
+}
+
+int salt_gemma4_text_state_contract_begin_request(
+        SaltGemma4Text *model, const int *prompt_ids, int prompt_count) {
+    int start;
+    if (!model || !model->state_contract_enabled || !prompt_ids ||
+        prompt_count < 1 || model->state_contract_request_active ||
+        model->state_contract_record_active || model->position < prompt_count)
+        return -1;
+    if (g4_state_contract_init(&model->state_contract_observer,
+            model->state_contract_arena, model->state_contract_arena_bytes,
+            model->state_contract_mode, model->state_contract_compatibility,
+            model->state_contract_initial_state) != G4_STATE_CONTRACT_OK)
+        return -1;
+    start = model->position - prompt_count;
+    for (int index = 0; index < prompt_count; index++) {
+        uint8_t child[32];
+        if (g4_state_contract_child_root(model->state_contract_root,
+                prompt_ids[index], (uint64_t)(start + index),
+                G4_STATE_CONTRACT_EVENT_PREFILL, child) !=
+                    G4_STATE_CONTRACT_OK)
+            return -1;
+        memcpy(model->state_contract_root, child, sizeof child);
+        model->state_contract_previous_2 =
+            model->state_contract_previous_1;
+        model->state_contract_previous_1 = prompt_ids[index];
+    }
+    model->text_descriptor.observer = g4_text_state_contract_observe;
+    model->text_descriptor.observer_context = model;
+    model->state_contract_request_active = 1;
+    return 0;
+}
+
+int salt_gemma4_text_state_contract_begin_step(
+        SaltGemma4Text *model, int token, const float *parent_logits) {
+    int32_t token_id = token;
+    float token_logit;
+    uint32_t record = UINT32_MAX;
+    if (!model || !model->state_contract_enabled ||
+        !model->state_contract_request_active ||
+        model->state_contract_record_active || !parent_logits ||
+        token < 0 || token >= G4_VOCAB)
+        return -1;
+    token_logit = parent_logits[token];
+    if (g4_state_contract_begin(&model->state_contract_observer,
+            (uint64_t)model->position, G4_STATE_CONTRACT_EVENT_DECODE,
+            model->state_contract_previous_2,
+            model->state_contract_previous_1, token, SALT_TEXT_PHASE_DECODE,
+            0u, model->state_contract_root, &record) !=
+                G4_STATE_CONTRACT_OK ||
+        g4_state_contract_write_output(&model->state_contract_observer,
+            record, &token_id, &token_logit, 1u) != G4_STATE_CONTRACT_OK)
+        return -1;
+    model->state_contract_record = record;
+    model->state_contract_position = (uint64_t)model->position;
+    model->state_contract_input_token = token;
+    model->state_contract_record_active = 1;
+    return 0;
+}
+
+int salt_gemma4_text_state_contract_finish_step(
+        SaltGemma4Text *model, int token) {
+    uint8_t child[32];
+    if (!model || !model->state_contract_enabled ||
+        !model->state_contract_request_active ||
+        !model->state_contract_record_active ||
+        token != model->state_contract_input_token ||
+        (uint64_t)model->position != model->state_contract_position + 1u)
+        return -1;
+    if (g4_state_contract_child_root(model->state_contract_root, token,
+            model->state_contract_position, G4_STATE_CONTRACT_EVENT_DECODE,
+            child) != G4_STATE_CONTRACT_OK ||
+        g4_state_contract_seal(&model->state_contract_observer,
+            model->state_contract_record, token, 0u, child) !=
+                G4_STATE_CONTRACT_OK)
+        return -1;
+    memcpy(model->state_contract_root, child, sizeof child);
+    model->state_contract_previous_2 = model->state_contract_previous_1;
+    model->state_contract_previous_1 = token;
+    model->state_contract_record = UINT32_MAX;
+    model->state_contract_record_active = 0;
+    return 0;
+}
+
+int salt_gemma4_text_state_contract_end_request(
+        SaltGemma4Text *model, const uint8_t **bytes,
+        size_t *byte_count, int *valid) {
+    if (!model || !model->state_contract_enabled ||
+        !model->state_contract_request_active ||
+        !bytes || !byte_count || !valid)
+        return -1;
+    *bytes = g4_state_contract_bytes(
+        &model->state_contract_observer, byte_count);
+    *valid = g4_state_contract_validate(&model->state_contract_observer) ==
+        G4_STATE_CONTRACT_OK;
+    model->text_descriptor.observer = NULL;
+    model->text_descriptor.observer_context = NULL;
+    model->state_contract_request_active = 0;
+    model->state_contract_record_active = 0;
+    model->state_contract_record = UINT32_MAX;
+    return *bytes ? 0 : -1;
+}
+
 static int g4_text_gpu_resource_acquire(
         void *opaque, uint32_t layer, const int32_t *experts,
         uint32_t count, int32_t *slots) {
@@ -2326,6 +2640,43 @@ static int g4_runtime_host_bytes(const SaltGemma4Text *model,
     return 0;
 }
 
+#ifdef SALT_CUDA_TRUNK_RANGES
+static int g4_range_order(const void *left, const void *right) {
+    const SaltCudaRange *a = left, *b = right;
+    if (a->resource_id != b->resource_id)
+        return a->resource_id < b->resource_id ? -1 : 1;
+    return (a->begin > b->begin) - (a->begin < b->begin);
+}
+
+/* Page overlap is common between components. Merge once before admission;
+ * the same extents drive the forecast, registration and teardown. */
+static int g4_plan_trunk_ranges(SaltGemma4Text *model, uint64_t *registered) {
+    long page = sysconf(_SC_PAGESIZE);
+    SaltCudaRange *ranges = model->trunk_ranges;
+    size_t used = 0;
+    if (page <= 0 || !model->trunk_range_count) return -1;
+    qsort(ranges, model->trunk_range_count, sizeof *ranges, g4_range_order);
+    for (size_t i = 0; i < model->trunk_range_count; i++) {
+        SaltCudaRange r = ranges[i];
+        size_t size = model->maps[r.resource_id].map_len;
+        r.begin -= r.begin % (size_t)page;
+        size_t pad = ((size_t)page - r.end % (size_t)page) % (size_t)page;
+        r.end = pad > size - r.end ? size : r.end + pad;
+        if (used && ranges[used-1].resource_id == r.resource_id &&
+                r.begin <= ranges[used-1].end) {
+            if (r.end > ranges[used-1].end) ranges[used-1].end = r.end;
+        } else {
+            ranges[used++] = r;
+        }
+    }
+    model->trunk_range_count = used;
+    for (size_t i = 0; i < used; i++)
+        if (g4_u64_add(registered, ranges[i].end - ranges[i].begin) != 0)
+            return -1;
+    return 0;
+}
+#endif
+
 static int g4_startup_admit_full_gpu(SaltGemma4Text *model) {
     SaltGpuStartupRequirements backend;
     SaltGpuWeightAddressability policy;
@@ -2371,8 +2722,23 @@ static int g4_startup_admit_full_gpu(SaltGemma4Text *model) {
         cache_slots = G4_LAYERS * G4_EXPERTS;
     expert_residency_bytes = (uint64_t)(uint32_t)cache_slots * G4_SLOT_BYTES;
     if (policy == SALT_GPU_WEIGHT_ADDRESS_REGISTERED_PERSISTENT) {
-        model->startup_registered_bytes = source_bytes;
+#ifdef SALT_GEMMA4_CUDA_MTP
+        if (model->mtp.path && g4_u64_add(&source_bytes, G4_MTP_BYTES) != 0)
+            return -1;
+#endif
         addressability_bytes = source_bytes;
+#ifdef SALT_CUDA_TRUNK_RANGES
+        if (g4_registered_cuda_gpu_program(model) && !model->nvfp4_mode) {
+            addressability_bytes = model->pool.map_len;
+            if (g4_plan_trunk_ranges(model, &addressability_bytes) != 0 ||
+                (model->mtp.path && g4_u64_add(&addressability_bytes,
+                                               G4_MTP_BYTES) != 0))
+                return -1;
+        } else {
+            model->trunk_range_count = 0;
+        }
+#endif
+        model->startup_registered_bytes = addressability_bytes;
     } else if (policy == SALT_GPU_WEIGHT_ADDRESS_PAGEABLE) {
         model->startup_pageable_bytes = source_bytes;
         if (model->gpu_bounded_weights) {
@@ -2694,10 +3060,27 @@ static int init_full_gpu(SaltGemma4Text *model) {
         model->gpu_pool_registered = 1;
     }
     if (profile) described_done = g4_now_s();
-    for (int i = 0; i < model->map_count; i++)
+    for (int i = 0; i < model->map_count; i++) {
+#ifdef SALT_CUDA_TRUNK_RANGES
+        if (policy == SALT_GPU_WEIGHT_ADDRESS_REGISTERED_PERSISTENT &&
+                model->trunk_range_count) {
+            size_t first = 0, end;
+            while (first < model->trunk_range_count &&
+                   model->trunk_ranges[first].resource_id < (uint32_t)i) first++;
+            end = first;
+            while (end < model->trunk_range_count &&
+                   model->trunk_ranges[end].resource_id == (uint32_t)i) end++;
+            /* The tokenizer has a retained fd but no CUDA tensor. */
+            if (end > first && salt_cuda_register_trunk_ranges((uint32_t)i,
+                    model->trunk_ranges + first, end - first) != 0)
+                return -1;
+            continue;
+        }
+#endif
         if (salt_gpu_weight_resource_activate(SALT_GPU_RESOURCE_TRUNK,
                 (uint32_t)i, policy) != 0)
             return -1;
+    }
     if (model->gpu_trunk_shared_pool) {
         if (policy != SALT_GPU_WEIGHT_ADDRESS_BOUNDED_WINDOW)
             return -1;
@@ -3401,6 +3784,20 @@ SaltGemma4Text *salt_gemma4_text_load(FILE *binding, int max_context,
         set_error(error, error_size, "invalid engine TARGET policy");
         goto fail;
     }
+    if (getenv("SALT_GEMMA_MTP_SOURCE")) {
+#ifdef SALT_GEMMA4_CUDA_MTP
+        if (!platform_recipe || strcmp(platform_recipe, "spark") ||
+            model->target_policy.route_count != 1u ||
+            model->target_policy.target_rows < 2u) {
+            set_error(error, error_size, "Gemma MTP requires spark, F1 and X >= 2");
+            goto fail;
+        }
+        model->mtp.path = getenv("SALT_GEMMA_MTP_SOURCE");
+#else
+        set_error(error, error_size, "Gemma MTP requires CUDA");
+        goto fail;
+#endif
+    }
     model->target_area_active_workers =
         (int)model->target_policy.worker_budget;
     if (g4_recipe_int("SALT_EXPERT_MATRIX_WAVES", 0, 1,
@@ -3817,6 +4214,15 @@ SaltGemma4Text *salt_gemma4_text_load(FILE *binding, int max_context,
     fputs("GEMMA4_TEXT_TOKEN_STAGE compile_begin\n", stderr);
     fflush(stderr);
 /* SALT_GEMMA4_PHYSICAL_BUILD_ONLY_END v1 */
+#ifdef SALT_GEMMA4_CUDA_MTP
+    if (model->mtp.path && (!g4_registered_cuda_gpu_program(model) ||
+            !model->text_gpu.ready || model->nvfp4_mode ||
+            g4_mtp_cuda_init(&model->mtp, model->text_gpu.backend_state,
+                             (uint32_t)model->map_count) != 0)) {
+        set_error(error, error_size, "Gemma CUDA assistant authentication or binding failed");
+        goto fail;
+    }
+#endif
     if (init_text_token_program(model) != 0) {
         set_error(error, error_size,
                   "Gemma 4 token program initialization failed");
@@ -3841,6 +4247,9 @@ fail:
 void salt_gemma4_text_free(SaltGemma4Text *model) {
     int shared_failed = 0;
     if (!model) return;
+    free(model->state_contract_arena);
+    model->state_contract_arena = NULL;
+    model->state_contract_arena_bytes = 0;
     if (model->prefill_decode_lookahead.status ==
             SALT_TEXT_LOOKAHEAD_ELIGIBLE ||
         model->prefill_decode_lookahead.status ==
@@ -3982,6 +4391,9 @@ void salt_gemma4_text_free(SaltGemma4Text *model) {
             }
         }
 /* SALT_GEMMA4_PHYSICAL_BUILD_ONLY_END v1 */
+#ifdef SALT_GEMMA4_CUDA_MTP
+        if (g4_mtp_cuda_close(&model->mtp) != 0) failed = 1;
+#endif
         if (model->gpu_pool_registered &&
             salt_gpu_weight_resource_unbind(
                 SALT_GPU_RESOURCE_EXPERT_LAYER, 15) != 0)
@@ -5392,6 +5804,8 @@ static int init_text_verify(SaltGemma4Text *model) {
     model->text_descriptor.maximum_context = (uint32_t)model->max_context;
     model->text_descriptor.norm_epsilon = G4_EPS;
     model->text_descriptor.embedding_scale = G4_EMBED_SCALE;
+    model->text_descriptor.observer = NULL;
+    model->text_descriptor.observer_context = NULL;
     model->text_kv_state.position = (uint32_t)model->position;
     maximum_candidates = model->target_policy.target_rows;
     if (maximum_candidates < SALT_GEMMA4_TEXT_NFQ_MAX_CANDIDATES)
@@ -7920,6 +8334,8 @@ static int routed_experts(SaltGemma4Text *model, int layer_index,
     int detail = model && model->decode_detail.ffn_detail_enabled &&
         !model->full_gpu_intent && !model->nvfp4_mode;
     double mark = profile ? g4_now_s() : 0.0;
+    uint64_t generation = model ? model->token_transition_generation + 1u : 0u;
+    uint64_t stage_ns = g4_manifest_stage_begin();
     for (int i = 0; i < G4_TOPK; i++) {
         for (int j = i + 1; j < G4_TOPK; j++) {
             if (selected[j] < selected[i]) {
@@ -8133,6 +8549,8 @@ static int routed_experts(SaltGemma4Text *model, int layer_index,
         model->decode_detail.ffn_expert_fetch_s += g4_now_s() - mark;
         mark = g4_now_s();
     }
+    stage_ns = g4_manifest_stage_end(stage_ns, (uint32_t)layer_index,
+        SALT_MANIFEST_STAGE_EXPERT_FETCH, generation, (uint64_t)acquired);
     if (model->full_gpu_intent) {
         if (model->gpu_bounded_weights) {
             for (int i = 0; i < G4_TOPK; i++) {
@@ -8280,6 +8698,8 @@ static int routed_experts(SaltGemma4Text *model, int layer_index,
         model->decode_detail.ffn_expert_compute_s += g4_now_s() - mark;
         mark = g4_now_s();
     }
+    stage_ns = g4_manifest_stage_end(stage_ns, (uint32_t)layer_index,
+        SALT_MANIFEST_STAGE_EXPERT_COMPUTE, generation, (uint64_t)G4_TOPK);
 /* SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1 */
 #if 0
 /* SALT_GEMMA4_PHYSICAL_BUILD_ONLY_END v1 */
@@ -8297,11 +8717,15 @@ static int routed_experts(SaltGemma4Text *model, int layer_index,
     model->expert_inflight_slots = 0;
     if (profile)
         model->decode_detail.ffn_expert_release_s += g4_now_s() - mark;
+    stage_ns = g4_manifest_stage_end(stage_ns, (uint32_t)layer_index,
+        SALT_MANIFEST_STAGE_EXPERT_RELEASE, generation, (uint64_t)acquired);
     if (release_failed || compute_failed) return -1;
     memset(output, 0, G4_HIDDEN * sizeof(float));
     for (int i = 0; i < G4_TOPK; i++)
         for (int d = 0; d < G4_HIDDEN; d++)
             output[d] += tasks[i].output[d] * weights[i];
+    (void)g4_manifest_stage_end(stage_ns, (uint32_t)layer_index,
+        SALT_MANIFEST_STAGE_EXPERT_MERGE, generation, (uint64_t)G4_TOPK);
     return 0;
 }
 
@@ -8310,6 +8734,8 @@ static int feed_forward(SaltGemma4Text *model, G4Layer *layer,
                         int ordinary_decode) {
     int profile = model && model->decode_detail.enabled;
     double mark = profile ? g4_now_s() : 0.0;
+    uint64_t generation = model ? model->token_transition_generation + 1u : 0u;
+    uint64_t stage_ns = g4_manifest_stage_begin();
     int rc;
     if (salt_gemma4_rmsnorm(model->norm_a, residual,
             layer->pre_ffn_norm.values, G4_HIDDEN, G4_EPS, 1) != 0)
@@ -8340,6 +8766,8 @@ static int feed_forward(SaltGemma4Text *model, G4Layer *layer,
         model->decode_detail.ffn_dense_s += g4_now_s() - mark;
         mark = g4_now_s();
     }
+    stage_ns = g4_manifest_stage_end(stage_ns, (uint32_t)layer_index,
+        SALT_MANIFEST_STAGE_FFN_DENSE, generation, 0u);
 
     if (salt_gemma4_router_input(model->norm_a, residual,
             layer->router_scale.values, G4_HIDDEN, G4_EPS) != 0)
@@ -8368,6 +8796,8 @@ static int feed_forward(SaltGemma4Text *model, G4Layer *layer,
         model->decode_detail.ffn_route_s += g4_now_s() - mark;
         mark = g4_now_s();
     }
+    stage_ns = g4_manifest_stage_end(stage_ns, (uint32_t)layer_index,
+        SALT_MANIFEST_STAGE_FFN_ROUTE, generation, 0u);
     if (routed_experts(model, layer_index, model->norm_b,
             selected, weights, model->routed_output) != 0)
         return step_fail("routed-experts", layer_index, model->position);
@@ -8375,6 +8805,8 @@ static int feed_forward(SaltGemma4Text *model, G4Layer *layer,
         model->decode_detail.ffn_experts_s += g4_now_s() - mark;
         mark = g4_now_s();
     }
+    stage_ns = g4_manifest_stage_end(stage_ns, (uint32_t)layer_index,
+        SALT_MANIFEST_STAGE_FFN_EXPERTS, generation, 0u);
     rc = salt_gemma4_parallel_ffn_combine(output, residual,
         model->dense_output, model->routed_output,
         layer->post_ffn_norm_1.values, layer->post_ffn_norm_2.values,
@@ -8382,6 +8814,8 @@ static int feed_forward(SaltGemma4Text *model, G4Layer *layer,
         G4_HIDDEN, G4_EPS, model->parallel_scratch);
     if (profile)
         model->decode_detail.ffn_combine_s += g4_now_s() - mark;
+    (void)g4_manifest_stage_end(stage_ns, (uint32_t)layer_index,
+        SALT_MANIFEST_STAGE_FFN_COMBINE, generation, 0u);
     if (rc != 0)
         return step_fail("parallel-combine", layer_index, model->position);
     if (g4_memory_budget_ok(model, "decode-layer", layer_index) != 0)
@@ -9754,6 +10188,8 @@ static int g4_gpu_phase_begin(
         (phase != SALT_TEXT_PHASE_PREFILL &&
          phase != SALT_TEXT_PHASE_DECODE))
         return -1;
+    if (model->state_contract_enabled)
+        model->state_contract_phase = (uint32_t)phase;
     if (!salt_gpu_cuda_present()) return 0;
     if (salt_gpu_defer()) return -1;
     return salt_gpu_set_defer(1);
@@ -9767,6 +10203,7 @@ static int g4_gpu_phase_end(
         (phase != SALT_TEXT_PHASE_PREFILL &&
          phase != SALT_TEXT_PHASE_DECODE))
         return -1;
+    if (model->state_contract_enabled) model->state_contract_phase = 0u;
     if (!salt_gpu_cuda_present()) return operation_status == 0 ? 0 : -1;
     if (!salt_gpu_defer()) return -1;
     rc = salt_gpu_set_defer(0);
@@ -9885,6 +10322,8 @@ static int g4_pageable_gpu_prefill(
     uint64_t projections = 0, expert_gate_up = 0, expert_down = 0;
     uint64_t templates = 0, template_reuses = 0, dynamic_patches = 0;
     uint64_t selected_jobs = 0, physical_kernels = 0, host_launches = 0;
+    uint64_t route_events = 0, route_async_copies = 0;
+    uint64_t route_main_stream_syncs = 0;
     uint64_t transfer_bytes = 0, logits_bytes = 0, kv_publish_bytes = 0;
     uint64_t clear_bytes = 0;
     int start, completed = 0, chunks = 0;
@@ -10031,6 +10470,10 @@ static int g4_pageable_gpu_prefill(
 /* SALT_GEMMA4_PHYSICAL_BUILD_ONLY_END v1 */
             backend->backend_physical_kernel_nodes == 0u ||
             backend->backend_host_kernel_launch_calls == 0u ||
+            (g4_compact_hmm_gpu_program(model) &&
+             (backend->backend_route_events != G4_LAYERS ||
+              backend->backend_route_async_copies != G4_LAYERS ||
+              backend->backend_route_main_stream_syncs != 0u)) ||
             backend->initial_transfer_bytes !=
                 (uint64_t)(uint32_t)batch * sizeof(int32_t) ||
 /* SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1 */
@@ -10079,6 +10522,12 @@ static int g4_pageable_gpu_prefill(
                     (unsigned long long)backend->final_kv_publish_bytes);
             return -1;
         }
+#ifdef SALT_GEMMA4_CUDA_MTP
+        if (model->mtp.weights && completed + batch == token_count) {
+            model->mtp.hidden_row = (uint32_t)batch - 1u;
+            model->mtp.generation = result.transition_generation;
+        }
+#endif
         chunk_logits = (const float *)(const void *)(
             result.view.canonical_base +
             model->text_program.layout.position_logits);
@@ -10104,6 +10553,9 @@ static int g4_pageable_gpu_prefill(
         selected_jobs += backend->backend_selected_jobs;
         physical_kernels += backend->backend_physical_kernel_nodes;
         host_launches += backend->backend_host_kernel_launch_calls;
+        route_events += backend->backend_route_events;
+        route_async_copies += backend->backend_route_async_copies;
+        route_main_stream_syncs += backend->backend_route_main_stream_syncs;
         transfer_bytes += backend->initial_transfer_bytes;
         logits_bytes += backend->final_logits_transfer_bytes;
         kv_publish_bytes += backend->final_kv_publish_bytes;
@@ -10128,6 +10580,8 @@ static int g4_pageable_gpu_prefill(
         "expert_gate_up=%llu expert_down=%llu templates=%llu "
         "template_reuses=%llu dynamic_patches=%llu selected_jobs=%llu "
         "physical_kernels=%llu host_launches=%llu "
+        "route_events=%llu route_async_copies=%llu "
+        "route_main_stream_syncs=%llu "
         "input_transfer_bytes=%llu logits_transfer_bytes=%llu "
         "kv_publish_bytes=%llu canonical_clear_bytes=%llu\n",
         token_count, chunks, model->text_program.maximum_candidates,
@@ -10139,6 +10593,9 @@ static int g4_pageable_gpu_prefill(
         (unsigned long long)selected_jobs,
         (unsigned long long)physical_kernels,
         (unsigned long long)host_launches,
+        (unsigned long long)route_events,
+        (unsigned long long)route_async_copies,
+        (unsigned long long)route_main_stream_syncs,
         (unsigned long long)transfer_bytes,
         (unsigned long long)logits_bytes,
         (unsigned long long)kv_publish_bytes,
@@ -11450,10 +11907,34 @@ static int g4_scheduler_target(
     if (!model || !controller || !tokens || !parent || !result ||
         count == 0u || count > INT_MAX)
         return -1;
-    return salt_gemma4_text_target_epoch_active(
+    int rc = salt_gemma4_text_target_epoch_active(
         model, controller, tokens, (int)count,
         parent, g4_target_generate_exact_miss, NULL, result);
+#ifdef SALT_GEMMA4_CUDA_MTP
+    if (!rc && model->mtp.weights && result->target.committed_count) {
+        model->mtp.hidden_row = result->target.committed_count - 1u;
+        model->mtp.generation = result->target.transition_generation;
+    }
+#endif
+    return rc;
 }
+
+#ifdef SALT_GEMMA4_CUDA_MTP
+static int g4_scheduler_mtp(void *opaque, int32_t root, uint32_t position,
+                            uint32_t extra, int32_t *suffix) {
+    SaltGemma4Text *model = (SaltGemma4Text *)opaque;
+    uint64_t begin = salt_manifest_now_ns();
+    int rc;
+    if (model->mtp.generation != model->text_kv_state.transition_generation ||
+        position != (uint32_t)model->position) return -1;
+    rc = g4_mtp_cuda_draft(&model->mtp, model->text_gpu.backend_state,
+                           root, position, extra, suffix);
+    salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, SALT_MANIFEST_PHASE_DECODE,
+        position, extra, UINT32_MAX, 93u, rc, begin, salt_manifest_now_ns(),
+        model->mtp.generation, (uint32_t)root);
+    return rc;
+}
+#endif
 
 #if 0 /* Isolated control; retain for comparison, not normal dispatch. */
 /* Normal history/projection candidates are proposals, not exact transition
@@ -11505,6 +11986,14 @@ int salt_gemma4_text_scheduler_binding(
 
     binding->select_proposal = g4_scheduler_select_proposal;
     binding->target = g4_scheduler_target;
+#ifdef SALT_GEMMA4_CUDA_MTP
+    if (model->mtp.weights) {
+        uint32_t x = model->target_policy.target_rows;
+        binding->causal_proposal = g4_scheduler_mtp;
+        binding->causal_proposal_max = x < G4_MTP_MAX_EXTRA + 1u
+            ? x : G4_MTP_MAX_EXTRA + 1u;
+    }
+#endif
     /* Isolation candidate: preserve the known-prefix implementation above,
      * but let the existing target verifier evaluate tentative proposals. */
     binding->prove_prefix = NULL;
@@ -12248,9 +12737,13 @@ int salt_gemma4_text_step(SaltGemma4Text *model, int token, float *logits) {
             model->text_kv_state.transition_generation == UINT64_MAX)
             return step_fail("fine-token-state", -1, model->position);
         generation = model->text_kv_state.transition_generation + 1u;
-        if (salt_text_execute_all(&model->text_program,
-                &model->text_executor, generation,
-                (uint32_t)model->position, &input_token, 1u, &fine) != 0 ||
+        if (model->state_contract_enabled)
+            model->state_contract_phase = SALT_TEXT_PHASE_DECODE;
+        execute_rc = salt_text_execute_all(&model->text_program,
+            &model->text_executor, generation,
+            (uint32_t)model->position, &input_token, 1u, &fine);
+        if (model->state_contract_enabled) model->state_contract_phase = 0u;
+        if (execute_rc != 0 ||
             fine.status != SALT_TEXT_VERIFY_COMMITTED ||
             fine.committed_count != 1u ||
             fine.result_position != (uint32_t)model->position + 1u ||
@@ -12259,7 +12752,11 @@ int salt_gemma4_text_step(SaltGemma4Text *model, int token, float *logits) {
             fine.view.canonical_bytes < model->text_program.layout.total_bytes ||
             fine.backend.engine_submissions != 1u ||
             fine.backend.completion_fences != 1u ||
-            fine.backend.intermediate_host_publications != 0u)
+            fine.backend.intermediate_host_publications != 0u ||
+            (g4_compact_hmm_gpu_program(model) &&
+             (fine.backend.backend_route_events != G4_LAYERS ||
+              fine.backend.backend_route_async_copies != G4_LAYERS ||
+              fine.backend.backend_route_main_stream_syncs != 0u)))
             return step_fail("fine-token-execute", -1, model->position);
         if (logits)
             memcpy(logits, fine.view.canonical_base +
@@ -12267,6 +12764,12 @@ int salt_gemma4_text_step(SaltGemma4Text *model, int token, float *logits) {
                    (size_t)G4_VOCAB * sizeof(float));
         model->position = (int)fine.result_position;
         model->token_transition_generation = fine.transition_generation;
+#ifdef SALT_GEMMA4_CUDA_MTP
+        if (model->mtp.weights) {
+            model->mtp.hidden_row = 0u;
+            model->mtp.generation = fine.transition_generation;
+        }
+#endif
         memset(&model->token_backend_last, 0,
                sizeof model->token_backend_last);
         model->token_backend_last.caller_submissions =
@@ -12287,6 +12790,8 @@ int salt_gemma4_text_step(SaltGemma4Text *model, int token, float *logits) {
                 "GEMMA4_FINE_TOKEN_WATERFALL position=%d total_s=%.9f "
                 "cells=%u submissions=%u barriers=%u fences=%u "
                 "graph_sessions=%u graph_nodes=%u graph_barriers=%u "
+                "route_events=%u route_async_copies=%u "
+                "route_main_stream_syncs=%u "
                 "intermediate_publications=%u final_publications=1 "
                 "kv_publish_bytes=%llu\n",
                 model->position, g4_now_s() - start,
@@ -12297,6 +12802,9 @@ int salt_gemma4_text_step(SaltGemma4Text *model, int token, float *logits) {
                 fine.backend.cpu_graph_sessions,
                 fine.backend.cpu_graph_nodes,
                 fine.backend.cpu_graph_barriers,
+                fine.backend.backend_route_events,
+                fine.backend.backend_route_async_copies,
+                fine.backend.backend_route_main_stream_syncs,
                 model->token_backend_last.intermediate_host_publications,
                 (unsigned long long)fine.backend.final_kv_publish_bytes);
         return 0;

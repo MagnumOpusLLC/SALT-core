@@ -9,14 +9,17 @@
  * that mapping per char, encode applies it per byte. Plain-string
  * vocabs pass through as UTF-8.
  */
+#define _POSIX_C_SOURCE 200809L
 #include "salt/salt.h"
-#include "salt/tokenizer.h"
+#include "salt/tokenizer_span.h"
 #include "json.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* ---------------- byte <-> unicode tables (gpt-2 style) ----------- */
 static void byte_tables(SaltTokenizer *t) {
@@ -266,34 +269,11 @@ static int tokenizer_mode(const JDoc *doc, const JEntry *model) {
 }
 
 /* ---------------- load ---------------------------------------------- */
-int salt_tokenizer_load(SaltTokenizer *t, const char *path) {
+static int tokenizer_load_owned(SaltTokenizer *t, char *buf, size_t sz) {
     memset(t, 0, sizeof *t);
     byte_tables(t);
 
-    /* a directory arg means "find the tokenizer in here": try
-     * tokenizer.json first (HF byte-level BPE) */
-    char auto_path[4096];
-    struct stat st;
-    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(auto_path, sizeof auto_path, "%s/tokenizer.json", path);
-        path = auto_path;
-    }
-
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "tokenizer: cannot read %s\n", path); return -1; }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 2 || sz > (1L << 30)) { fclose(f); return -1; }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return -1; }
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-        free(buf); fclose(f); return -1;
-    }
-    fclose(f);
-    buf[sz] = 0;
-
-    JDoc *doc = json_parse(buf, (size_t)sz);
+    JDoc *doc = json_parse(buf, sz);
     if (!doc) { fprintf(stderr, "tokenizer: bad json\n"); free(buf); return -1; }
     const JEntry *model = json_get(doc->root, doc->nroot, "model");
     if (!model || model->type != 2) {
@@ -454,6 +434,53 @@ fail:
     free(buf);
     salt_tokenizer_free(t);
     return -1;
+}
+
+int salt_tokenizer_load(SaltTokenizer *t, const char *path) {
+    char auto_path[4096];
+    struct stat st;
+    FILE *f;
+    long sz;
+    char *buf;
+    if (!t || !path) return -1;
+    /* Preserve directory auto-discovery for existing callers. */
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(auto_path, sizeof auto_path, "%s/tokenizer.json", path);
+        path = auto_path;
+    }
+    f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "tokenizer: cannot read %s\n", path); return -1; }
+    if (fseek(f, 0, SEEK_END) || (sz = ftell(f)) < 2 ||
+        sz > (1L << 30) || fseek(f, 0, SEEK_SET)) { fclose(f); return -1; }
+    buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return -1; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); return -1;
+    }
+    fclose(f);
+    buf[sz] = 0;
+    return tokenizer_load_owned(t, buf, (size_t)sz);
+}
+
+int salt_tokenizer_load_fd_span(SaltTokenizer *t, int fd,
+                                 uint64_t offset, size_t bytes) {
+    struct stat st;
+    char *buf;
+    size_t done = 0;
+    if (!t || fd < 0 || bytes < 2 || bytes > (size_t)(1u << 30) ||
+        fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        offset > (uint64_t)st.st_size || bytes > (uint64_t)st.st_size - offset)
+        return -1;
+    buf = (char *)malloc(bytes + 1);
+    if (!buf) return -1;
+    while (done < bytes) {
+        ssize_t n = pread(fd, buf + done, bytes - done, (off_t)(offset + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { free(buf); return -1; }
+        done += (size_t)n;
+    }
+    buf[bytes] = 0;
+    return tokenizer_load_owned(t, buf, bytes);
 }
 
 int salt_tokenizer_load_fd(SaltTokenizer *t, int fd) {

@@ -60,7 +60,7 @@ static unsigned decode_zero_copy;
 static unsigned decode_mixed;
 static unsigned decode_cpu;
 static unsigned decode_dense_chain;
-static unsigned manifest_emit = 1u;
+static unsigned manifest_emit = 0u;
 static unsigned mtp_enabled, mtp_draft_n;
 static unsigned native_target_warm_all, native_target_warmup_rows, native_target_x;
 static char mtp_source[PATH_MAX], mtp_receipt[PATH_MAX];
@@ -106,7 +106,7 @@ int salt_lr_configure(unsigned block) {
 }
 int salt_lr_configure_file(const char *path) {
     char line[160];
-    unsigned block = 1, seats = 0, conservation_gb = 0, products = 0, overlap = 0, advice = 0, mapped = 0, zero_copy = 0, mixed = 0, cpu = 0, dense_chain = 0, emit = 1, mtp = 0, draft_n = 0, warm_all = 0, warmup_rows = 0, target_x = 0, found = 0;
+    unsigned block = 1, seats = 0, conservation_gb = 0, products = 0, overlap = 0, advice = 0, mapped = 0, zero_copy = 0, mixed = 0, cpu = 0, dense_chain = 0, emit = 0, mtp = 0, draft_n = 0, warm_all = 0, warmup_rows = 0, target_x = 0, found = 0;
     FILE *f;
     if (initialized || !path || !(f = fopen(path, "r"))) return SALT_TFAIL(-1);
     while (fgets(line, sizeof line, f)) {

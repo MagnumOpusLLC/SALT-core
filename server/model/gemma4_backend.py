@@ -4595,6 +4595,15 @@ class Gemma4Backend:
         }
         engine_config = dict(GEMMA_ENGINE_CONFIG)
 # SALT_GEMMA4_PHYSICAL_BUILD_ONLY_BEGIN v1
+        manifest_path = os.environ.get("SALT_TEXT_MANIFEST_DUMP")
+        if manifest_path and manifest_path != "0":
+            environment["SALT_TEXT_MANIFEST_DUMP"] = manifest_path
+        mtp = os.environ.get("SALT_GEMMA_MTP_SOURCE")
+        if mtp is not None:
+            if (engine_config.get("SALT_GEMMA_PLATFORM_RECIPE") != "spark" or
+                    not os.path.isabs(mtp)):
+                raise BackendError("Gemma MTP requires spark and an absolute source path")
+            environment["SALT_GEMMA_MTP_SOURCE"] = mtp
         decode_mode = os.environ.get("GEMMA4_DECODE_MODE")
         if decode_mode is not None:
             if decode_mode not in ("recipe", "mixed", "full-gpu"):
@@ -4603,6 +4612,15 @@ class Gemma4Backend:
                     "SALT_GEMMA_PLATFORM_RECIPE") not in ("mac-metal", "spark-hmm", "spark")):
                 raise BackendError("Gemma decode override is limited to mac-metal, spark-hmm, and spark")
             engine_config["SALT_GEMMA_DECODE_MODE"] = decode_mode
+        ordered_reduction = os.environ.get("GEMMA4_ORDERED_REDUCTION")
+        if ordered_reduction is not None:
+            if ordered_reduction not in ("reference", "ledger"):
+                raise BackendError(
+                    "GEMMA4_ORDERED_REDUCTION must be reference or ledger"
+                )
+            engine_config["SALT_ORDERED_REDUCTION_REALIZATION"] = (
+                ordered_reduction
+            )
         stderr_mode = os.environ.get("SALT_SERVER_STDERR", "summary")
         if stderr_mode not in ("summary", "diagnostic", "waterfall"):
             raise BackendError(
@@ -4847,6 +4865,7 @@ class Gemma4Backend:
                     validate_gemma_target_route_config(GEMMA_ENGINE_CONFIG).items()
                     if key != "x"
                 },
+                "mtp_requested": "SALT_GEMMA_MTP_SOURCE" in os.environ,
                 "target_x": validate_gemma_target_route_config(
                     GEMMA_ENGINE_CONFIG
                 )["x"],

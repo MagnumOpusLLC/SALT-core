@@ -17,7 +17,7 @@ SOURCES=(models/lfm2-24b-a2b/server.c models/lfm2-24b-a2b/runtime.c \
   models/lfm2-24b-a2b/lfm_qnorm.c models/lfm2-24b-a2b/lfm_sample.c \
   models/lfm2-24b-a2b/lfm_hc_stub.c \
   src/model.c src/st.c src/cache.c src/tokenizer.c src/mem.c \
-  src/text_verify.c src/text_verify_cpu.c src/text_exec.c src/text_token.c \
+  src/text_verify.c src/manifest.c src/text_verify_cpu.c src/text_exec.c src/text_token.c \
   src/tensorops.c src/area_scan.c src/attn.c src/kernels.c src/simd.c \
   src/gpu_resource.c src/gpu_residency.c src/dpr.c src/dpr_store.c src/dpr_stats.c \
   src/bitmath.c src/sampling.c src/sha256.c)

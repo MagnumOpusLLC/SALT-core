@@ -1,4 +1,5 @@
 #include "salt/text_token.h"
+#include "salt/manifest.h"
 #include "salt/tensorops.h"
 
 #include <limits.h>
@@ -88,9 +89,19 @@ static int token_abort(
     if (executor->ops->abort(executor->context, program, execution,
             status, completed) != 0) {
         result->status = SALT_TEXT_TOKEN_FATAL;
+        salt_manifest_execution_end_basic(
+            salt_manifest_current_execution(), -1, result->result_position,
+            0u, result->backend.caller_submissions,
+            result->backend.completion_fences,
+            result->backend.internal_dependency_barriers);
         return -1;
     }
     result->status = status;
+    salt_manifest_execution_end_basic(
+        salt_manifest_current_execution(), (int)status,
+        result->result_position, 0u, result->backend.caller_submissions,
+        result->backend.completion_fences,
+        result->backend.internal_dependency_barriers);
     return status == SALT_TEXT_TOKEN_NEED_RESOURCE ? 0 : -1;
 }
 
@@ -107,6 +118,7 @@ static int token_execute_node(void *opaque, uint32_t index) {
     SaltTextTokenProgramRun *run = (SaltTextTokenProgramRun *)opaque;
     const SaltTextTokenCell *cell;
     SaltTextTokenCellResult rc;
+    uint64_t cell_begin, cell_end;
     if (!run || !run->program || !run->executor || !run->execution ||
         !run->result || index >= run->program->cell_count)
         return -1;
@@ -133,8 +145,15 @@ static int token_execute_node(void *opaque, uint32_t index) {
             return -1;
         }
     }
+    cell_begin = salt_manifest_now_ns();
     rc = run->executor->ops->execute_cell(
         run->executor->context, run->program, run->execution, cell, index);
+    cell_end = salt_manifest_now_ns();
+    salt_manifest_record(SALT_MANIFEST_EVENT_TOKEN_CELL, 0u,
+        SALT_MANIFEST_PHASE_DECODE, index, 1u,
+        cell->layer < 0 ? UINT32_MAX : (uint32_t)cell->layer,
+        (uint32_t)cell->kind, (int)rc, cell_begin, cell_end,
+        run->execution->transition_generation, cell->destination_bytes);
     if (rc == SALT_TEXT_TOKEN_CELL_NEED_RESOURCE) {
         if (!(cell->flags & SALT_TEXT_TOKEN_CELL_RESOURCE_CHECK)) {
             run->failure_status = SALT_TEXT_TOKEN_FATAL;
@@ -160,9 +179,17 @@ static int token_execute_node(void *opaque, uint32_t index) {
         run->result->backend.tentative_write_bytes += cell->destination_bytes;
     }
     if (cell->flags & SALT_TEXT_TOKEN_CELL_BARRIER_AFTER) {
-        if (run->executor->ops->dependency_barrier(
+        uint64_t barrier_begin = salt_manifest_now_ns();
+        int barrier_status = run->executor->ops->dependency_barrier(
                 run->executor->context, run->program, run->execution,
-                cell, index) != 0) {
+                cell, index);
+        salt_manifest_record(SALT_MANIFEST_EVENT_BARRIER, 0u,
+            SALT_MANIFEST_PHASE_DECODE, index, 1u,
+            cell->layer < 0 ? UINT32_MAX : (uint32_t)cell->layer,
+            (uint32_t)cell->kind, barrier_status,
+            barrier_begin, salt_manifest_now_ns(),
+            run->execution->transition_generation, cell->completion_id);
+        if (barrier_status != 0) {
             run->failure_status = SALT_TEXT_TOKEN_EXECUTOR_FAILURE;
             return -1;
         }
@@ -195,9 +222,14 @@ int salt_text_token_execute(
     result->result_position = execution->source_position;
     result->input_token_id = execution->input_token_id;
     result->transition_generation = execution->transition_generation;
+    uint32_t manifest_execution = salt_manifest_execution_begin(
+        SALT_MANIFEST_PHASE_DECODE, execution->transition_generation,
+        execution->source_position, 1u, 1u, SALT_MANIFEST_BACKEND_TOKEN);
     if (executor->ops->begin(
             executor->context, program, execution) != 0) {
         result->status = SALT_TEXT_TOKEN_EXECUTOR_FAILURE;
+        salt_manifest_execution_end_basic(manifest_execution, -1,
+            result->result_position, 0u, 0u, 0u, 0u);
         return -1;
     }
     result->backend.caller_submissions = 1;
@@ -229,5 +261,9 @@ int salt_text_token_execute(
     result->backend.final_publications = 1;
     result->result_position = execution->source_position + 1u;
     result->status = SALT_TEXT_TOKEN_COMMITTED;
+    salt_manifest_execution_end_basic(manifest_execution, 0,
+        result->result_position, 1u, result->backend.caller_submissions,
+        result->backend.completion_fences,
+        result->backend.internal_dependency_barriers);
     return 0;
 }

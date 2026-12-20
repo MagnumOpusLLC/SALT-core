@@ -25,6 +25,39 @@ static int range_valid(uint64_t offset, uint64_t bytes) {
     return bytes > 0 && offset <= UINT64_MAX - bytes;
 }
 
+int salt_tensor_ordered_reduction_compile(
+        SaltTensorOrderedReductionPlan *plan,
+        const SaltTensorOrderedReductionDesc *descriptor) {
+    size_t terms, scratch = 0u;
+    SaltTensorOrderedReductionPlan built;
+    if (!plan || !descriptor ||
+        descriptor->realization > SALT_TENSOR_ORDERED_REDUCTION_LEDGER ||
+        descriptor->sequence_count == 0u || descriptor->term_count == 0u ||
+        descriptor->tile_terms == 0u ||
+        descriptor->tile_terms > descriptor->term_count ||
+        descriptor->producer_width == 0u ||
+        descriptor->producer_width > descriptor->tile_terms ||
+        descriptor->term_bytes == 0u)
+        return -1;
+    memset(&built, 0, sizeof built);
+    built.realization = descriptor->realization;
+    built.sequence_count = descriptor->sequence_count;
+    built.term_count = descriptor->term_count;
+    built.tile_terms = descriptor->tile_terms;
+    built.producer_width = descriptor->producer_width;
+    built.term_bytes = descriptor->term_bytes;
+    if (descriptor->realization == SALT_TENSOR_ORDERED_REDUCTION_LEDGER) {
+        if (multiply_size(descriptor->sequence_count,
+                          descriptor->tile_terms, &terms) != 0 ||
+            multiply_size(terms, descriptor->term_bytes, &scratch) != 0)
+            return -1;
+    }
+    built.scratch_bytes = scratch;
+    built.ready = 1;
+    *plan = built;
+    return 0;
+}
+
 int salt_tensor_storage_validate(const SaltTensorStorageSpec *storage,
                                  uint32_t rows, uint32_t cols) {
     uint64_t elements, expected_values, groups, expected_group_bytes;

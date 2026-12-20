@@ -1,11 +1,13 @@
 #include "salt/gpu.h"
 #include "salt/gpu_residency.h"
 #include "salt/gpu_resource.h"
+#include "salt/manifest.h"
 #include "salt/text_verify.h"
 
 #include <cuda_runtime.h>
 
 #include "gpu_cuda_text_kv.cuh"
+#include "gpu_cuda_ranges.h"
 
 #include <chrono>
 #include <limits.h>
@@ -27,6 +29,8 @@ typedef struct CudaResource {
     int used;
     int active;
     int registered;
+    const SaltCudaRange *ranges;
+    size_t registered_bytes;
     uint32_t kind, id;
     SaltGpuWeightAddressability policy;
     const unsigned char *host;
@@ -77,19 +81,24 @@ typedef struct CudaBatchDesc {
     (CUDA_TEXT_LAYERS * CUDA_TEXT_EXPERTS * 3u)
 #define CUDA_TEXT_GRAPH_COUNT CUDA_TEXT_MAX_CANDIDATES
 #define CUDA_TEXT_GRAPH_MAX_NODES 2048u
-#define CUDA_TEXT_MAX_EXTENTS (CUDA_TEXT_LAYERS * 2u + 1u)
+#define CUDA_TEXT_MAX_EXTENTS (CUDA_TEXT_LAYERS * 3u + 1u)
 #define CUDA_TEXT_STATE_MAGIC UINT64_C(0x4355545854505247)
 
 typedef struct CudaAttentionKvSync CudaAttentionKvSync;
 
 typedef struct CudaTextTensorRef {
     const unsigned char *resource;
+    const unsigned char *scale_resource;
+    const unsigned char *bias_resource;
     uint64_t value_offset;
     uint64_t scale_offset;
     uint64_t bias_offset;
     uint32_t rows;
     uint32_t cols;
-    uint32_t encoding;
+    SaltTensorEncoding encoding;
+    /* Occupies SaltTextModelGpuTensorView's tail padding. Device model ops do
+     * not read it; the core uses it only to force a table patch after a
+     * same-address bounded-mapping generation change. */
     uint32_t reserved;
 } CudaTextTensorRef;
 
@@ -98,6 +107,12 @@ static_assert(sizeof(CudaTextTensorRef) == sizeof(SaltTextModelGpuTensorView),
 static_assert(offsetof(CudaTextTensorRef, resource) ==
     offsetof(SaltTextModelGpuTensorView, resource),
     "model expert table resource offset");
+static_assert(offsetof(CudaTextTensorRef, scale_resource) ==
+    offsetof(SaltTextModelGpuTensorView, scale_resource),
+    "model expert table scale resource offset");
+static_assert(offsetof(CudaTextTensorRef, bias_resource) ==
+    offsetof(SaltTextModelGpuTensorView, bias_resource),
+    "model expert table bias resource offset");
 static_assert(offsetof(CudaTextTensorRef, encoding) ==
     offsetof(SaltTextModelGpuTensorView, encoding),
     "model expert table encoding offset");
@@ -133,8 +148,8 @@ static SaltTextModelGpuTensorView cuda_text_model_view(
     SaltTextModelGpuTensorView view = {};
     if (!ref) return view;
     view.resource = (void *)ref->resource;
-    view.scale_resource = view.resource;
-    view.bias_resource = view.resource;
+    view.scale_resource = (void *)ref->scale_resource;
+    view.bias_resource = (void *)ref->bias_resource;
     view.value_offset = ref->value_offset;
     view.scale_offset = ref->scale_offset;
     view.bias_offset = ref->bias_offset;
@@ -199,6 +214,9 @@ typedef struct CudaTextProgramState {
     size_t canonical_bytes;
     size_t status_offset;
     cudaStream_t stream;
+    cudaStream_t route_stream;
+    cudaEvent_t route_source_event;
+    cudaEvent_t route_ready_event;
     CudaTextTensorRef *device_experts;
     CudaTextKvRef *device_kv;
     CudaTextTensorRef embedding, final_norm, output_head;
@@ -222,6 +240,9 @@ typedef struct CudaTextProgramState {
     size_t attention_dynamic_limit;
     float *attention_score_workspace;
     size_t attention_score_workspace_floats;
+    SaltTensorOrderedReductionPlan ordered_reduction;
+    SaltTensorOrderedReductionPlan combine_ordered_reduction;
+    SaltTensorOrderedReductionPlan topk_ordered_reduction;
     uint32_t graphs_ready;
     uint32_t extent_graph_count;
     uint32_t extent_graphs_ready;
@@ -242,8 +263,10 @@ typedef struct CudaTextProgramCommand {
     uint32_t barrier_count;
     uint32_t highest_completion;
     uint32_t ffn_norm_wave_layer;
+    uint32_t ffn_norm_ledger_layer;
     uint32_t resource_layer;
     uint32_t resource_pending;
+    uint32_t route_event_armed;
     uint32_t request_count;
     uint32_t expert_chain_mask;
     int32_t request_experts[CUDA_TEXT_EXPERTS];
@@ -472,6 +495,38 @@ __device__ static float cuda_bf16(const unsigned char *p) {
     return __uint_as_float((uint32_t)cuda_load_u16(p) << 16);
 }
 
+/* Gemma's accepted affine-Q4 geometry has 64-value groups and dimensions that
+ * are multiples of 64.  One warp therefore needs one scale/bias pair and four
+ * packed words for each 32-column half.  Load each value once and broadcast it;
+ * every lane keeps the established F32 multiply/add and accumulator order. */
+__device__ static void cuda_q4_warp_affine(
+        const unsigned char *resource, uint64_t soff, uint64_t boff,
+        uint64_t group, float *scale, float *bias) {
+    int lane = (int)threadIdx.x & 31;
+    float local_scale = 0.0f, local_bias = 0.0f;
+    if (lane == 0) {
+        local_scale = cuda_bf16(resource + soff + group * 2u);
+        local_bias = cuda_bf16(resource + boff + group * 2u);
+    }
+    *scale = __shfl_sync(0xffffffffu, local_scale, 0);
+    *bias = __shfl_sync(0xffffffffu, local_bias, 0);
+}
+
+__device__ static float cuda_q4_warp_dequant(
+        const unsigned char *resource, uint64_t voff, uint64_t first,
+        float scale, float bias) {
+    int lane = (int)threadIdx.x & 31;
+    int leader = lane & ~7;
+    uint32_t local_packed = 0u;
+    if ((lane & 7) == 0)
+        local_packed = cuda_load_u32(
+            resource + voff + ((first + (uint64_t)(uint32_t)lane) >> 3u) * 4u);
+    uint32_t packed = __shfl_sync(0xffffffffu, local_packed, leader);
+    uint32_t quantized = (packed >> ((lane & 7) * 4)) & 15u;
+    float value = __fmul_rn((float)quantized, scale);
+    return __fadd_rn(value, bias);
+}
+
 __device__ static float cuda_f32(const unsigned char *p) {
     return __uint_as_float(cuda_load_u32(p));
 }
@@ -616,24 +671,42 @@ __global__ static void cuda_q4_warp_exact(
     uint64_t boff, const float *x, float *y, int R, int C) {
     int lane = (int)threadIdx.x & 31;
     int warp = (int)threadIdx.x >> 5;
-    int r = (int)blockIdx.x * 4 + warp;
+    int r = (int)blockIdx.x * ((int)blockDim.x >> 5) + warp;
     int batch = (int)blockIdx.y;
     float acc = 0.0f;
     if (r < R) {
         const float *input = x + (size_t)batch * (size_t)C;
-        for (int c = lane; c < C; c += 32) {
-            uint64_t k = (uint64_t)(uint32_t)r * (uint32_t)C +
-                         (uint32_t)c;
-            uint64_t g = k / 64u;
-            uint32_t packed = cuda_load_u32(
-                resource + voff + (k >> 3u) * 4u);
-            uint32_t q = (packed >> ((k & 7u) * 4u)) & 15u;
-            float scale = cuda_bf16(resource + soff + g * 2u);
-            float bias = cuda_bf16(resource + boff + g * 2u);
-            float dequant = __fmul_rn((float)q, scale);
-            dequant = __fadd_rn(dequant, bias);
-            float product = __fmul_rn(dequant, input[c]);
-            acc = __fadd_rn(acc, product);
+        uint64_t row_base = (uint64_t)(uint32_t)r * (uint32_t)C;
+        if ((C & 63) == 0) {
+            for (int cb = 0; cb < C; cb += 64) {
+                uint64_t group = (row_base + (uint32_t)cb) / 64u;
+                float scale = cuda_bf16(resource + soff + group * 2u);
+                float bias = cuda_bf16(resource + boff + group * 2u);
+                for (int half = 0; half < 64; half += 32) {
+                    int c = cb + half + lane;
+                    uint64_t k = row_base + (uint32_t)c;
+                    uint32_t packed = resource[voff + (k >> 1u)];
+                    uint32_t q =
+                        (packed >> ((k & 1u) * 4u)) & 15u;
+                    float dequant = __fmul_rn((float)q, scale);
+                    dequant = __fadd_rn(dequant, bias);
+                    float product = __fmul_rn(dequant, input[c]);
+                    acc = __fadd_rn(acc, product);
+                }
+            }
+        } else {
+            for (int c = lane; c < C; c += 32) {
+                uint64_t k = row_base + (uint32_t)c;
+                uint64_t g = k / 64u;
+                uint32_t packed = resource[voff + (k >> 1u)];
+                uint32_t q = (packed >> ((k & 1u) * 4u)) & 15u;
+                float scale = cuda_bf16(resource + soff + g * 2u);
+                float bias = cuda_bf16(resource + boff + g * 2u);
+                float dequant = __fmul_rn((float)q, scale);
+                dequant = __fadd_rn(dequant, bias);
+                float product = __fmul_rn(dequant, input[c]);
+                acc = __fadd_rn(acc, product);
+            }
         }
     }
     unsigned int mask = 0xffffffffu;
@@ -650,6 +723,117 @@ __global__ static void cuda_q4_warp_exact(
     float t1 = __fadd_rn(lane1, lane3);
     if (lane == 0 && r < R)
         y[(size_t)batch * (size_t)R + (size_t)r] = __fadd_rn(t0, t1);
+}
+
+__global__ static void cuda_q4_warp_exact_pair(
+    const unsigned char *resource, uint64_t voff, uint64_t soff,
+    uint64_t boff, const float *x, float *y, int R, int C) {
+    int lane = (int)threadIdx.x & 31;
+    int warp = (int)threadIdx.x >> 5;
+    int pair = ((int)blockIdx.x * ((int)blockDim.x >> 5) + warp) * 2;
+    int r0 = pair;
+    int r1 = pair + 1;
+    int batch = (int)blockIdx.y;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    const float *input = x + (size_t)batch * (size_t)C;
+    uint64_t row0 = (uint64_t)(uint32_t)r0 * (uint32_t)C;
+    uint64_t row1 = (uint64_t)(uint32_t)r1 * (uint32_t)C;
+    if ((C & 63) == 0) {
+        for (int cb = 0; cb < C; cb += 64) {
+            float scale0 = 0.0f, bias0 = 0.0f;
+            float scale1 = 0.0f, bias1 = 0.0f;
+            if (r0 < R) {
+                uint64_t group0 = (row0 + (uint32_t)cb) / 64u;
+                scale0 = cuda_bf16(resource + soff + group0 * 2u);
+                bias0 = cuda_bf16(resource + boff + group0 * 2u);
+            }
+            if (r1 < R) {
+                uint64_t group1 = (row1 + (uint32_t)cb) / 64u;
+                scale1 = cuda_bf16(resource + soff + group1 * 2u);
+                bias1 = cuda_bf16(resource + boff + group1 * 2u);
+            }
+            for (int half = 0; half < 64; half += 32) {
+                int c = cb + half + lane;
+                float input_value = input[c];
+                if (r0 < R) {
+                    uint64_t k0 = row0 + (uint32_t)c;
+                    uint32_t packed0 = resource[voff + (k0 >> 1u)];
+                    uint32_t q0 =
+                        (packed0 >> ((k0 & 1u) * 4u)) & 15u;
+                    float dequant0 = __fmul_rn((float)q0, scale0);
+                    dequant0 = __fadd_rn(dequant0, bias0);
+                    float product0 = __fmul_rn(dequant0, input_value);
+                    acc0 = __fadd_rn(acc0, product0);
+                }
+                if (r1 < R) {
+                    uint64_t k1 = row1 + (uint32_t)c;
+                    uint32_t packed1 = resource[voff + (k1 >> 1u)];
+                    uint32_t q1 =
+                        (packed1 >> ((k1 & 1u) * 4u)) & 15u;
+                    float dequant1 = __fmul_rn((float)q1, scale1);
+                    dequant1 = __fadd_rn(dequant1, bias1);
+                    float product1 = __fmul_rn(dequant1, input_value);
+                    acc1 = __fadd_rn(acc1, product1);
+                }
+            }
+        }
+    } else {
+        for (int c = lane; c < C; c += 32) {
+            float input_value = input[c];
+            if (r0 < R) {
+                uint64_t k0 = row0 + (uint32_t)c;
+                uint64_t group0 = k0 / 64u;
+                uint32_t packed0 = resource[voff + (k0 >> 1u)];
+                uint32_t q0 = (packed0 >> ((k0 & 1u) * 4u)) & 15u;
+                float scale0 = cuda_bf16(resource + soff + group0 * 2u);
+                float bias0 = cuda_bf16(resource + boff + group0 * 2u);
+                float dequant0 = __fmul_rn((float)q0, scale0);
+                dequant0 = __fadd_rn(dequant0, bias0);
+                float product0 = __fmul_rn(dequant0, input_value);
+                acc0 = __fadd_rn(acc0, product0);
+            }
+            if (r1 < R) {
+                uint64_t k1 = row1 + (uint32_t)c;
+                uint64_t group1 = k1 / 64u;
+                uint32_t packed1 = resource[voff + (k1 >> 1u)];
+                uint32_t q1 = (packed1 >> ((k1 & 1u) * 4u)) & 15u;
+                float scale1 = cuda_bf16(resource + soff + group1 * 2u);
+                float bias1 = cuda_bf16(resource + boff + group1 * 2u);
+                float dequant1 = __fmul_rn((float)q1, scale1);
+                dequant1 = __fadd_rn(dequant1, bias1);
+                float product1 = __fmul_rn(dequant1, input_value);
+                acc1 = __fadd_rn(acc1, product1);
+            }
+        }
+    }
+    unsigned int mask = 0xffffffffu;
+    int base = lane & 3;
+    float lane_sum0 = 0.0f;
+    for (int a = 0; a < 8; a++)
+        lane_sum0 = __fadd_rn(
+            lane_sum0, __shfl_sync(mask, acc0, base + 4 * a));
+    float lane00 = __shfl_sync(mask, lane_sum0, 0);
+    float lane01 = __shfl_sync(mask, lane_sum0, 1);
+    float lane02 = __shfl_sync(mask, lane_sum0, 2);
+    float lane03 = __shfl_sync(mask, lane_sum0, 3);
+    float t00 = __fadd_rn(lane00, lane02);
+    float t01 = __fadd_rn(lane01, lane03);
+    if (lane == 0 && r0 < R)
+        y[(size_t)batch * (size_t)R + (size_t)r0] =
+            __fadd_rn(t00, t01);
+    float lane_sum1 = 0.0f;
+    for (int a = 0; a < 8; a++)
+        lane_sum1 = __fadd_rn(
+            lane_sum1, __shfl_sync(mask, acc1, base + 4 * a));
+    float lane10 = __shfl_sync(mask, lane_sum1, 0);
+    float lane11 = __shfl_sync(mask, lane_sum1, 1);
+    float lane12 = __shfl_sync(mask, lane_sum1, 2);
+    float lane13 = __shfl_sync(mask, lane_sum1, 3);
+    float t10 = __fadd_rn(lane10, lane12);
+    float t11 = __fadd_rn(lane11, lane13);
+    if (lane == 0 && r1 < R)
+        y[(size_t)batch * (size_t)R + (size_t)r1] =
+            __fadd_rn(t10, t11);
 }
 
 __global__ static void cuda_q8_exact(
@@ -906,42 +1090,70 @@ __global__ static void cuda_nvfp4_heterogeneous_warp(
 __global__ static void cuda_q4_warp_batch(
     const unsigned char *resource, uint64_t voff, uint64_t soff,
     uint64_t boff, const float *x, float *y, int R, int C, int B) {
-    __shared__ float dequant[32];
+    __shared__ float dequant[1024];
     int lane = (int)threadIdx.x & 31;
     int warp = (int)threadIdx.x >> 5;
     int r = (int)blockIdx.x;
     float acc[16];
     if (r >= R) return;
     for (int i = 0; i < 16; i++) acc[i] = 0.0f;
-    for (int cb = 0; cb < C; cb += 32) {
-        if (warp == 0) {
-            int c = cb + lane;
-            if (c < C) {
-                uint64_t k = (uint64_t)(uint32_t)r * (uint32_t)C +
-                             (uint32_t)c;
-                uint64_t g = k / 64u;
-                uint32_t packed = cuda_load_u32(
-                    resource + voff + (k >> 3u) * 4u);
-                uint32_t q = (packed >> ((k & 7u) * 4u)) & 15u;
-                float scale = cuda_bf16(resource + soff + g * 2u);
-                float bias = cuda_bf16(resource + boff + g * 2u);
-                float value = __fmul_rn((float)q, scale);
-                dequant[lane] = __fadd_rn(value, bias);
-            } else {
-                dequant[lane] = 0.0f;
+    if ((C & 63) == 0) {
+        uint64_t row_base = (uint64_t)(uint32_t)r * (uint32_t)C;
+        for (int cb = 0; cb < C; cb += 1024) {
+            int sub = warp * 64;
+            if (sub < 1024 && cb + sub < C) {
+                float scale, bias;
+                cuda_q4_warp_affine(resource, soff, boff,
+                    (row_base + (uint32_t)(cb + sub)) / 64u,
+                    &scale, &bias);
+                for (int half = 0; half < 64; half += 32)
+                    dequant[sub + half + lane] = cuda_q4_warp_dequant(
+                        resource, voff,
+                        row_base + (uint32_t)(cb + sub + half), scale, bias);
             }
+            __syncthreads();
+            int index = 0;
+            for (int token = warp; token < B; token += 32, index++)
+                for (int inner = 0; inner < 1024 && cb + inner < C;
+                     inner += 32) {
+                    int c = cb + inner + lane;
+                    float product = __fmul_rn(dequant[inner + lane],
+                        x[(size_t)token * (size_t)C + (size_t)c]);
+                    acc[index] = __fadd_rn(acc[index], product);
+                }
+            __syncthreads();
         }
-        __syncthreads();
-        int index = 0;
-        for (int token = warp; token < B; token += 32, index++) {
-            int c = cb + lane;
-            if (c < C) {
-                float product = __fmul_rn(
-                    dequant[lane], x[(size_t)token * (size_t)C + (size_t)c]);
-                acc[index] = __fadd_rn(acc[index], product);
+    } else {
+        for (int cb = 0; cb < C; cb += 32) {
+            if (warp == 0) {
+                int c = cb + lane;
+                if (c < C) {
+                    uint64_t k = (uint64_t)(uint32_t)r * (uint32_t)C +
+                                 (uint32_t)c;
+                    uint64_t g = k / 64u;
+                    uint32_t packed = cuda_load_u32(
+                        resource + voff + (k >> 3u) * 4u);
+                    uint32_t q = (packed >> ((k & 7u) * 4u)) & 15u;
+                    float scale = cuda_bf16(resource + soff + g * 2u);
+                    float bias = cuda_bf16(resource + boff + g * 2u);
+                    float value = __fmul_rn((float)q, scale);
+                    dequant[lane] = __fadd_rn(value, bias);
+                } else {
+                    dequant[lane] = 0.0f;
+                }
             }
+            __syncthreads();
+            int index = 0;
+            for (int token = warp; token < B; token += 32, index++) {
+                int c = cb + lane;
+                if (c < C) {
+                    float product = __fmul_rn(dequant[lane],
+                        x[(size_t)token * (size_t)C + (size_t)c]);
+                    acc[index] = __fadd_rn(acc[index], product);
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
     unsigned int mask = 0xffffffffu;
     int base = lane & 3;
@@ -951,6 +1163,62 @@ __global__ static void cuda_q4_warp_batch(
         for (int a = 0; a < 8; a++)
             lane_sum = __fadd_rn(
                 lane_sum, __shfl_sync(mask, acc[index], base + 4 * a));
+        float lane0 = __shfl_sync(mask, lane_sum, 0);
+        float lane1 = __shfl_sync(mask, lane_sum, 1);
+        float lane2 = __shfl_sync(mask, lane_sum, 2);
+        float lane3 = __shfl_sync(mask, lane_sum, 3);
+        float t0 = __fadd_rn(lane0, lane2);
+        float t1 = __fadd_rn(lane1, lane3);
+        if (lane == 0)
+            y[(size_t)token * (size_t)R + (size_t)r] = __fadd_rn(t0, t1);
+    }
+}
+
+/* The normal Gemma PREFILL cell is at most 64 rows.  Sixteen warps load one
+ * 1024-weight tile cooperatively, then each warp owns up to four token rows.
+ * This retains the exact per-row accumulator order while allowing two blocks
+ * per SM instead of the 1024-thread form's single resident block. */
+__global__ static void cuda_q4_warp_batch64(
+        const unsigned char *resource, uint64_t voff, uint64_t soff,
+        uint64_t boff, const float *x, float *y, int R, int C, int B) {
+    __shared__ float dequant[1024];
+    int lane = (int)threadIdx.x & 31;
+    int warp = (int)threadIdx.x >> 5;
+    int r = (int)blockIdx.x;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (r >= R || B < 1 || B > 64 || (C & 63) != 0) return;
+    uint64_t row_base = (uint64_t)(uint32_t)r * (uint32_t)C;
+    for (int cb = 0; cb < C; cb += 1024) {
+        int sub = warp * 64;
+        if (cb + sub < C) {
+            float scale, bias;
+            cuda_q4_warp_affine(resource, soff, boff,
+                (row_base + (uint32_t)(cb + sub)) / 64u, &scale, &bias);
+            for (int half = 0; half < 64; half += 32)
+                dequant[sub + half + lane] = cuda_q4_warp_dequant(
+                    resource, voff,
+                    row_base + (uint32_t)(cb + sub + half), scale, bias);
+        }
+        __syncthreads();
+        int index = 0;
+        for (int token = warp; token < B; token += 16, index++)
+            for (int inner = 0; inner < 1024 && cb + inner < C;
+                 inner += 32) {
+                int c = cb + inner + lane;
+                float product = __fmul_rn(dequant[inner + lane],
+                    x[(size_t)token * (size_t)C + (size_t)c]);
+                acc[index] = __fadd_rn(acc[index], product);
+            }
+        __syncthreads();
+    }
+    unsigned int mask = 0xffffffffu;
+    int base = lane & 3;
+    int index = 0;
+    for (int token = warp; token < B; token += 16, index++) {
+        float lane_sum = 0.0f;
+        for (int item = 0; item < 8; item++)
+            lane_sum = __fadd_rn(lane_sum,
+                __shfl_sync(mask, acc[index], base + 4 * item));
         float lane0 = __shfl_sync(mask, lane_sum, 0);
         float lane1 = __shfl_sync(mask, lane_sum, 1);
         float lane2 = __shfl_sync(mask, lane_sum, 2);
@@ -1304,6 +1572,46 @@ __global__ static void cuda_text_rmsnorm_rows(
         with_scale, &inverse, status);
 }
 
+__global__ static void cuda_text_rmsnorm_ledger_rows(
+        const float *input, size_t input_stride, const unsigned char *weight,
+        uint32_t weight_encoding, float *output, size_t output_stride,
+        uint32_t rows, uint32_t width,
+        float epsilon, int with_scale, int *status) {
+    uint32_t row = (uint32_t)blockIdx.x;
+    extern __shared__ float terms[];
+    __shared__ float inverse;
+    if (row >= rows) return;
+    input += (size_t)row * input_stride;
+    output += (size_t)row * output_stride;
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float value = input[column];
+        terms[column] = __fmul_rn(value, value);
+        if (!isfinite(value)) cuda_text_fail(status);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (uint32_t column = 0; column < width; column++)
+            sum = __fadd_rn(sum, terms[column]);
+        inverse = cuda_salt_rsqrtf(
+            __fadd_rn(__fdiv_rn(sum, (float)width), epsilon));
+        if (!isfinite(inverse)) cuda_text_fail(status);
+    }
+    __syncthreads();
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float value = __fmul_rn(input[column], inverse);
+        if (with_scale) {
+            float scale = cuda_text_weight(weight, weight_encoding, column);
+            value = __fmul_rn(value, scale);
+            if (!isfinite(scale)) cuda_text_fail(status);
+        }
+        output[column] = value;
+        if (!isfinite(value)) cuda_text_fail(status);
+    }
+}
+
 __global__ static void cuda_text_rmsnorm_pair_rows(
         const float *input, size_t input_stride,
         const unsigned char *weight0, uint32_t weight0_encoding,
@@ -1321,6 +1629,62 @@ __global__ static void cuda_text_rmsnorm_pair_rows(
     cuda_text_norm_block(input + (size_t)row * input_stride, weight,
         weight_encoding, output + (size_t)row * output_stride, width, epsilon,
         1, &inverse, status);
+}
+
+__global__ static void cuda_text_ffn_norm_ledger_rows(
+        const float *input, size_t input_stride,
+        const unsigned char *dense_weight, uint32_t dense_encoding,
+        const unsigned char *routed_weight, uint32_t routed_encoding,
+        const float *router_weight,
+        float *dense_output, float *routed_output, float *router_output,
+        size_t output_stride, uint32_t rows, uint32_t width,
+        float epsilon, int *status) {
+    uint32_t row = (uint32_t)blockIdx.x;
+    extern __shared__ float terms[];
+    __shared__ float inverse;
+    __shared__ float root;
+    if (row >= rows) return;
+    input += (size_t)row * input_stride;
+    dense_output += (size_t)row * output_stride;
+    routed_output += (size_t)row * output_stride;
+    router_output += (size_t)row * output_stride;
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float value = input[column];
+        if (!isfinite(value)) cuda_text_fail(status);
+        terms[column] = __fmul_rn(value, value);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (uint32_t column = 0; column < width; column++)
+            sum = __fadd_rn(sum, terms[column]);
+        inverse = cuda_salt_rsqrtf(
+            __fadd_rn(__fdiv_rn(sum, (float)width), epsilon));
+        root = __fdiv_rn(1.0f, cuda_text_sqrtf((float)width));
+        if (!isfinite(inverse) || !isfinite(root)) cuda_text_fail(status);
+    }
+    __syncthreads();
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float dense_scale = cuda_text_weight(
+            dense_weight, dense_encoding, column);
+        float routed_scale = cuda_text_weight(
+            routed_weight, routed_encoding, column);
+        float router_scale = router_weight[column];
+        float value = __fmul_rn(input[column], inverse);
+        float dense_value = __fmul_rn(value, dense_scale);
+        float routed_value = __fmul_rn(value, routed_scale);
+        float router_value = __fmul_rn(
+            __fmul_rn(value, router_scale), root);
+        dense_output[column] = dense_value;
+        routed_output[column] = routed_value;
+        router_output[column] = router_value;
+        if (!isfinite(dense_scale) || !isfinite(routed_scale) ||
+            !isfinite(router_scale) || !isfinite(dense_value) ||
+            !isfinite(routed_value) || !isfinite(router_value))
+            cuda_text_fail(status);
+    }
 }
 
 __global__ static void cuda_text_embedding_q4(
@@ -1490,6 +1854,10 @@ __global__ static void cuda_text_publish_authoritative_kv(
         destination_values[column] = source_values[column];
     }
 }
+
+#ifdef SALT_CUDA_TILED_PREFILL
+#include "gpu_cuda_prefill.cuh"
+#endif
 
 __global__ static void cuda_text_attention_body(
         int full_attention, uint32_t n_heads, uint32_t n_kv_heads,
@@ -1995,6 +2363,47 @@ __global__ static void cuda_text_residual_postnorm_rows(
     }
 }
 
+__global__ static void cuda_text_residual_postnorm_ledger_rows(
+        const float *residual, float *branch,
+        const unsigned char *weight, uint32_t weight_encoding,
+        float *output, uint32_t rows, uint32_t width, float epsilon,
+        int *status) {
+    uint32_t row = (uint32_t)blockIdx.x;
+    extern __shared__ float terms[];
+    __shared__ float inverse;
+    if (row >= rows) return;
+    residual += (size_t)row * width;
+    branch += (size_t)row * width;
+    output += (size_t)row * width;
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float value = branch[column];
+        terms[column] = __fmul_rn(value, value);
+        if (!isfinite(value)) cuda_text_fail(status);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (uint32_t column = 0; column < width; column++)
+            sum = __fadd_rn(sum, terms[column]);
+        inverse = cuda_salt_rsqrtf(
+            __fadd_rn(__fdiv_rn(sum, (float)width), epsilon));
+        if (!isfinite(inverse)) cuda_text_fail(status);
+    }
+    __syncthreads();
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float scale = cuda_text_weight(weight, weight_encoding, column);
+        float normalized = __fmul_rn(
+            __fmul_rn(branch[column], inverse), scale);
+        float value = __fadd_rn(residual[column], normalized);
+        branch[column] = normalized;
+        output[column] = value;
+        if (!isfinite(scale) || !isfinite(normalized) || !isfinite(value))
+            cuda_text_fail(status);
+    }
+}
+
 __global__ static void cuda_text_ffn_add_rows(
         const float *residual, const float *dense, const float *routed,
         float *output, size_t elements, uint32_t mode, int *status) {
@@ -2104,6 +2513,80 @@ __global__ static void cuda_text_topk_rows(
             }
 }
 
+__global__ static void cuda_text_topk_ledger_rows(
+        const float *logits, const float *scales,
+        int32_t *selected, float *weights, uint32_t rows,
+        uint32_t experts, uint32_t topk, int *status) {
+    uint32_t row = (uint32_t)blockIdx.x;
+    extern __shared__ float exp_terms[];
+    __shared__ float maximum;
+    if (row >= rows) return;
+    logits += (size_t)row * experts;
+    selected += (size_t)row * topk;
+    weights += (size_t)row * topk;
+    if (threadIdx.x == 0) {
+        float peak = -1.0f / 0.0f;
+        for (uint32_t expert = 0; expert < experts; expert++)
+            if (logits[expert] > peak) peak = logits[expert];
+        maximum = peak;
+        for (uint32_t rank = 0; rank < topk; rank++) {
+            selected[rank] = -1;
+            weights[rank] = -1.0f / 0.0f;
+        }
+        for (uint32_t expert = 0; expert < experts; expert++) {
+            int rank = (int)topk - 1;
+            float score = logits[expert];
+            while (rank >= 0 &&
+                   (selected[rank] < 0 || score > weights[rank])) rank--;
+            if (rank < (int)topk - 1) {
+                for (int move = (int)topk - 2; move > rank; move--) {
+                    selected[move + 1] = selected[move];
+                    weights[move + 1] = weights[move];
+                }
+                selected[rank + 1] = (int32_t)expert;
+                weights[rank + 1] = score;
+            }
+        }
+    }
+    __syncthreads();
+    for (uint32_t expert = threadIdx.x; expert < experts;
+         expert += blockDim.x) {
+        float logit = logits[expert];
+        float scale = scales[expert];
+        exp_terms[expert] = cuda_salt_expf(__fadd_rn(logit, -maximum));
+        if (!isfinite(logit) || !isfinite(scale)) cuda_text_fail(status);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float all_sum = 0.0f, selected_sum = 0.0f;
+        for (uint32_t expert = 0; expert < experts; expert++)
+            all_sum = __fadd_rn(all_sum, exp_terms[expert]);
+        if (!(all_sum > 0.0f) || !isfinite(all_sum))
+            cuda_text_fail(status);
+        for (uint32_t rank = 0; rank < topk; rank++) {
+            weights[rank] = __fdiv_rn(
+                exp_terms[(uint32_t)selected[rank]], all_sum);
+            selected_sum = __fadd_rn(selected_sum, weights[rank]);
+        }
+        if (!(selected_sum > 0.0f) || !isfinite(selected_sum))
+            cuda_text_fail(status);
+        for (uint32_t rank = 0; rank < topk; rank++)
+            weights[rank] = __fmul_rn(
+                __fdiv_rn(weights[rank], selected_sum),
+                scales[(uint32_t)selected[rank]]);
+        for (uint32_t left = 0; left < topk; left++)
+            for (uint32_t right = left + 1u; right < topk; right++)
+                if (selected[right] < selected[left]) {
+                    int32_t id = selected[left];
+                    float weight = weights[left];
+                    selected[left] = selected[right];
+                    weights[left] = weights[right];
+                    selected[right] = id;
+                    weights[right] = weight;
+                }
+    }
+}
+
 __global__ static void cuda_text_group_maps(
         const int32_t *selected, uint32_t rows, uint32_t experts,
         uint32_t topk, int32_t *grouped_to_canonical,
@@ -2182,7 +2665,7 @@ __global__ static void cuda_text_expert_q4(
         const int32_t *selected, const int32_t *grouped_to_canonical,
         uint32_t jobs, uint32_t topk, const float *input,
         float *output, float *paired_up,
-        uint32_t expected_rows, uint32_t expected_cols,
+        uint32_t expected_rows, uint32_t expected_cols, int identity_route,
         int *status) {
     /* Both independent projections use the existing selected-resource table
      * and canonical seats; their accumulators and reduction order are private. */
@@ -2197,7 +2680,8 @@ __global__ static void cuda_text_expert_q4(
     CudaTextTensorRef ref = {0};
     int valid = grouped < jobs;
     if (valid) {
-        uint32_t canonical = (uint32_t)grouped_to_canonical[grouped];
+        uint32_t canonical = identity_route
+            ? grouped : (uint32_t)grouped_to_canonical[grouped];
         if (canonical >= jobs) valid = 0;
         else {
             int32_t expert = selected[canonical];
@@ -2216,20 +2700,45 @@ __global__ static void cuda_text_expert_q4(
     }
     float accumulator = 0.0f;
     if (row < ref.rows) {
-        const float *row_input = input + (size_t)grouped * ref.cols;
-        for (uint32_t column = (uint32_t)lane; column < ref.cols;
-             column += 32u) {
-            uint64_t k = (uint64_t)row * ref.cols + column;
-            uint64_t group = k / 64u;
-            uint32_t packed = cuda_load_u32(
-                ref.resource + ref.value_offset + (k >> 3u) * 4u);
-            uint32_t quantized = (packed >> ((k & 7u) * 4u)) & 15u;
-            float value = __fmul_rn((float)quantized,
-                cuda_bf16(ref.resource + ref.scale_offset + group * 2u));
-            value = __fadd_rn(value,
-                cuda_bf16(ref.resource + ref.bias_offset + group * 2u));
-            accumulator = __fadd_rn(accumulator,
-                __fmul_rn(value, row_input[column]));
+        const float *row_input = input +
+            (identity_route ? 0u : (size_t)grouped * ref.cols);
+        uint64_t row_base = (uint64_t)row * ref.cols;
+        if ((ref.cols & 63u) == 0u) {
+            for (uint32_t cb = 0; cb < ref.cols; cb += 64u) {
+                uint64_t group = (row_base + cb) / 64u;
+                float scale = cuda_bf16(
+                    ref.resource + ref.scale_offset + group * 2u);
+                float bias = cuda_bf16(
+                    ref.resource + ref.bias_offset + group * 2u);
+                for (uint32_t half = 0; half < 64u; half += 32u) {
+                    uint32_t column = cb + half + (uint32_t)lane;
+                    uint64_t k = row_base + column;
+                    uint32_t packed =
+                        ref.resource[ref.value_offset + (k >> 1u)];
+                    uint32_t quantized =
+                        (packed >> ((k & 1u) * 4u)) & 15u;
+                    float value = __fmul_rn((float)quantized, scale);
+                    value = __fadd_rn(value, bias);
+                    accumulator = __fadd_rn(accumulator,
+                        __fmul_rn(value, row_input[column]));
+                }
+            }
+        } else {
+            for (uint32_t column = (uint32_t)lane; column < ref.cols;
+                 column += 32u) {
+                uint64_t k = row_base + column;
+                uint64_t group = k / 64u;
+                uint32_t packed =
+                    ref.resource[ref.value_offset + (k >> 1u)];
+                uint32_t quantized =
+                    (packed >> ((k & 1u) * 4u)) & 15u;
+                float value = __fmul_rn((float)quantized,
+                    cuda_bf16(ref.resource + ref.scale_offset + group * 2u));
+                value = __fadd_rn(value,
+                    cuda_bf16(ref.resource + ref.bias_offset + group * 2u));
+                accumulator = __fadd_rn(accumulator,
+                    __fmul_rn(value, row_input[column]));
+            }
         }
     }
     unsigned int mask = 0xffffffffu;
@@ -2268,7 +2777,7 @@ __device__ static float cuda_text_warp_reduce_exact(float accumulator) {
 __global__ static void cuda_text_expert_q4_matrix(
         const CudaTextTensorRef *experts, uint32_t layer, uint32_t phase,
         const int32_t *selected, const int32_t *grouped_to_canonical,
-        uint32_t jobs, const float *input, float *output,
+        uint32_t jobs, const float *input, float *output, int identity_route,
         uint32_t expected_rows, uint32_t expected_cols, int *status) {
     uint32_t grouped0 = (uint32_t)blockIdx.y * 2u;
     uint32_t grouped1 = grouped0 + 1u;
@@ -2281,7 +2790,8 @@ __global__ static void cuda_text_expert_q4_matrix(
     int has1 = grouped1 < jobs;
     float accumulator0 = 0.0f, accumulator1 = 0.0f;
     if (grouped0 >= jobs) return;
-    canonical0 = (uint32_t)grouped_to_canonical[grouped0];
+    canonical0 = identity_route
+        ? grouped0 : (uint32_t)grouped_to_canonical[grouped0];
     if (canonical0 >= jobs) {
         if (lane == 0 && warp == 0) cuda_text_fail(status);
         return;
@@ -2300,7 +2810,8 @@ __global__ static void cuda_text_expert_q4_matrix(
         return;
     }
     if (has1) {
-        canonical1 = (uint32_t)grouped_to_canonical[grouped1];
+        canonical1 = identity_route
+            ? grouped1 : (uint32_t)grouped_to_canonical[grouped1];
         if (canonical1 >= jobs) {
             if (lane == 0 && warp == 0) cuda_text_fail(status);
             return;
@@ -2320,40 +2831,85 @@ __global__ static void cuda_text_expert_q4_matrix(
         }
     }
     if (row < expected_rows) {
-        for (uint32_t column = (uint32_t)lane; column < expected_cols;
-             column += 32u) {
-            uint64_t k = (uint64_t)row * expected_cols + column;
-            uint64_t group = k / 64u;
-            uint32_t packed0 = cuda_load_u32(ref0.resource +
-                ref0.value_offset + (k >> 3u) * 4u);
-            uint32_t quantized0 =
-                (packed0 >> ((k & 7u) * 4u)) & 15u;
-            float value0 = __fmul_rn((float)quantized0,
-                cuda_bf16(ref0.resource + ref0.scale_offset + group * 2u));
-            value0 = __fadd_rn(value0,
-                cuda_bf16(ref0.resource + ref0.bias_offset + group * 2u));
-            accumulator0 = __fadd_rn(accumulator0,
-                __fmul_rn(value0,
-                    input[(size_t)grouped0 * expected_cols + column]));
-            if (has1) {
-                float value1;
-                if (expert1 == expert0) {
-                    value1 = value0;
-                } else {
-                    uint32_t packed1 = cuda_load_u32(ref1.resource +
-                        ref1.value_offset + (k >> 3u) * 4u);
-                    uint32_t quantized1 =
-                        (packed1 >> ((k & 7u) * 4u)) & 15u;
-                    value1 = __fmul_rn((float)quantized1,
-                        cuda_bf16(ref1.resource +
-                            ref1.scale_offset + group * 2u));
-                    value1 = __fadd_rn(value1,
-                        cuda_bf16(ref1.resource +
-                            ref1.bias_offset + group * 2u));
+        uint64_t row_base = (uint64_t)row * expected_cols;
+        if ((expected_cols & 63u) == 0u) {
+            for (uint32_t cb = 0; cb < expected_cols; cb += 64u) {
+                float scale0, bias0, scale1 = 0.0f, bias1 = 0.0f;
+                uint64_t group = (row_base + cb) / 64u;
+                scale0 = cuda_bf16(
+                    ref0.resource + ref0.scale_offset + group * 2u);
+                bias0 = cuda_bf16(
+                    ref0.resource + ref0.bias_offset + group * 2u);
+                if (has1 && expert1 != expert0) {
+                    scale1 = cuda_bf16(
+                        ref1.resource + ref1.scale_offset + group * 2u);
+                    bias1 = cuda_bf16(
+                        ref1.resource + ref1.bias_offset + group * 2u);
                 }
-                accumulator1 = __fadd_rn(accumulator1,
-                    __fmul_rn(value1,
-                        input[(size_t)grouped1 * expected_cols + column]));
+                for (uint32_t half = 0; half < 64u; half += 32u) {
+                    uint32_t column = cb + half + (uint32_t)lane;
+                    uint64_t k = row_base + column;
+                    uint32_t packed0 =
+                        ref0.resource[ref0.value_offset + (k >> 1u)];
+                    uint32_t quantized0 =
+                        (packed0 >> ((k & 1u) * 4u)) & 15u;
+                    float value0 = __fmul_rn((float)quantized0, scale0);
+                    value0 = __fadd_rn(value0, bias0);
+                    accumulator0 = __fadd_rn(accumulator0,
+                        __fmul_rn(value0,
+                            input[(size_t)grouped0 * expected_cols + column]));
+                    if (has1) {
+                        float value1 = value0;
+                        if (expert1 != expert0) {
+                            uint32_t packed1 =
+                                ref1.resource[ref1.value_offset + (k >> 1u)];
+                            uint32_t quantized1 =
+                                (packed1 >> ((k & 1u) * 4u)) & 15u;
+                            value1 = __fmul_rn((float)quantized1, scale1);
+                            value1 = __fadd_rn(value1, bias1);
+                        }
+                        accumulator1 = __fadd_rn(accumulator1,
+                            __fmul_rn(value1,
+                                input[(size_t)grouped1 * expected_cols + column]));
+                    }
+                }
+            }
+        } else {
+            for (uint32_t column = (uint32_t)lane; column < expected_cols;
+                 column += 32u) {
+                uint64_t k = row_base + column;
+                uint64_t group = k / 64u;
+                uint32_t packed0 =
+                    ref0.resource[ref0.value_offset + (k >> 1u)];
+                uint32_t quantized0 =
+                    (packed0 >> ((k & 1u) * 4u)) & 15u;
+                float value0 = __fmul_rn((float)quantized0,
+                    cuda_bf16(ref0.resource + ref0.scale_offset + group * 2u));
+                value0 = __fadd_rn(value0,
+                    cuda_bf16(ref0.resource + ref0.bias_offset + group * 2u));
+                accumulator0 = __fadd_rn(accumulator0,
+                    __fmul_rn(value0,
+                        input[(size_t)grouped0 * expected_cols + column]));
+                if (has1) {
+                    float value1;
+                    if (expert1 == expert0) {
+                        value1 = value0;
+                    } else {
+                        uint32_t packed1 =
+                            ref1.resource[ref1.value_offset + (k >> 1u)];
+                        uint32_t quantized1 =
+                            (packed1 >> ((k & 1u) * 4u)) & 15u;
+                        value1 = __fmul_rn((float)quantized1,
+                            cuda_bf16(ref1.resource +
+                                ref1.scale_offset + group * 2u));
+                        value1 = __fadd_rn(value1,
+                            cuda_bf16(ref1.resource +
+                                ref1.bias_offset + group * 2u));
+                    }
+                    accumulator1 = __fadd_rn(accumulator1,
+                        __fmul_rn(value1,
+                            input[(size_t)grouped1 * expected_cols + column]));
+                }
             }
         }
     }
@@ -2377,7 +2933,8 @@ __global__ static void cuda_text_expert_reduce(
         float accumulator = 0.0f;
         for (uint32_t rank = 0; rank < topk; rank++) {
             uint32_t canonical = row * topk + rank;
-            uint32_t grouped = (uint32_t)canonical_to_grouped[canonical];
+            uint32_t grouped = rows == 1u
+                ? canonical : (uint32_t)canonical_to_grouped[canonical];
             if (grouped >= rows * topk) {
                 cuda_text_fail(status);
                 return;
@@ -2436,6 +2993,97 @@ __global__ static void cuda_text_parallel_combine_rows(
             __fadd_rn(residual[column], scratch_b[column]), effective_scalar);
         output[column] = value;
         if (!isfinite(value)) cuda_text_fail(status);
+    }
+}
+
+__global__ static void cuda_text_parallel_combine_ledger_rows(
+        const float *residual, const float *dense, const float *routed,
+        const float *dense_weight, const float *routed_weight,
+        const float *final_weight, float *scratch_a, float *scratch_b,
+        float *output, uint32_t rows, uint32_t width, float epsilon,
+        float scalar, const float *scalar_pointer, int *status) {
+    uint32_t row = (uint32_t)blockIdx.x;
+    extern __shared__ float ledger[];
+    float *dense_terms = ledger;
+    float *routed_terms = ledger + width;
+    __shared__ float inverse[3];
+    __shared__ float effective_scalar;
+    if (row >= rows) return;
+    if (threadIdx.x == 0) {
+        effective_scalar = scalar_pointer ? scalar_pointer[0] : scalar;
+        if (!isfinite(effective_scalar)) cuda_text_fail(status);
+    }
+    residual += (size_t)row * width;
+    dense += (size_t)row * width;
+    routed += (size_t)row * width;
+    scratch_a += (size_t)row * width;
+    scratch_b += (size_t)row * width;
+    output += (size_t)row * width;
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float dense_value = dense[column];
+        float routed_value = routed[column];
+        dense_terms[column] = __fmul_rn(dense_value, dense_value);
+        routed_terms[column] = __fmul_rn(routed_value, routed_value);
+        if (!isfinite(dense_value) || !isfinite(routed_value))
+            cuda_text_fail(status);
+    }
+    __syncthreads();
+    if (threadIdx.x < 2u) {
+        const float *terms = threadIdx.x == 0u
+            ? dense_terms : routed_terms;
+        float sum = 0.0f;
+        for (uint32_t column = 0; column < width; column++)
+            sum = __fadd_rn(sum, terms[column]);
+        inverse[threadIdx.x] = cuda_salt_rsqrtf(
+            __fadd_rn(__fdiv_rn(sum, (float)width), epsilon));
+        if (!isfinite(inverse[threadIdx.x])) cuda_text_fail(status);
+    }
+    __syncthreads();
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float dense_scale = dense_weight[column];
+        float routed_scale = routed_weight[column];
+        float dense_value = __fmul_rn(
+            __fmul_rn(dense[column], inverse[0]), dense_scale);
+        float routed_value = __fmul_rn(
+            __fmul_rn(routed[column], inverse[1]), routed_scale);
+        scratch_a[column] = dense_value;
+        scratch_b[column] = routed_value;
+        if (!isfinite(dense_scale) || !isfinite(routed_scale) ||
+            !isfinite(dense_value) || !isfinite(routed_value))
+            cuda_text_fail(status);
+    }
+    __syncthreads();
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float combined = __fadd_rn(scratch_a[column], scratch_b[column]);
+        scratch_a[column] = combined;
+        dense_terms[column] = __fmul_rn(combined, combined);
+        if (!isfinite(combined)) cuda_text_fail(status);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (uint32_t column = 0; column < width; column++)
+            sum = __fadd_rn(sum, dense_terms[column]);
+        inverse[2] = cuda_salt_rsqrtf(
+            __fadd_rn(__fdiv_rn(sum, (float)width), epsilon));
+        if (!isfinite(inverse[2])) cuda_text_fail(status);
+    }
+    __syncthreads();
+    for (uint32_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+        float final_scale = final_weight[column];
+        float normalized = __fmul_rn(
+            __fmul_rn(scratch_a[column], inverse[2]), final_scale);
+        float value = __fmul_rn(
+            __fadd_rn(residual[column], normalized), effective_scalar);
+        scratch_b[column] = normalized;
+        output[column] = value;
+        if (!isfinite(final_scale) || !isfinite(normalized) ||
+            !isfinite(value))
+            cuda_text_fail(status);
     }
 }
 
@@ -2677,21 +3325,43 @@ __global__ static void cuda_q4_heterogeneous_warp(
     if (descriptor_index < descriptor_count && descriptor.batch == 1 &&
         r < descriptor.rows) {
         const float *input = x + descriptor.input_offset;
-        for (int c = lane; c < descriptor.cols; c += 32) {
-            uint64_t k = (uint64_t)(uint32_t)r *
-                         (uint32_t)descriptor.cols + (uint32_t)c;
-            uint64_t g = k / 64u;
-            uint32_t packed = cuda_load_u32(descriptor.resource +
-                descriptor.value_offset + (k >> 3u) * 4u);
-            uint32_t q = (packed >> ((k & 7u) * 4u)) & 15u;
-            float scale = cuda_bf16(descriptor.resource +
-                descriptor.scale_offset + g * 2u);
-            float bias = cuda_bf16(descriptor.resource +
-                descriptor.bias_offset + g * 2u);
-            float dequant = __fmul_rn((float)q, scale);
-            dequant = __fadd_rn(dequant, bias);
-            float product = __fmul_rn(dequant, input[c]);
-            acc = __fadd_rn(acc, product);
+        uint64_t row_base = (uint64_t)(uint32_t)r *
+            (uint32_t)descriptor.cols;
+        if ((descriptor.cols & 63) == 0) {
+            for (int cb = 0; cb < descriptor.cols; cb += 64) {
+                uint64_t group = (row_base + (uint32_t)cb) / 64u;
+                float scale = cuda_bf16(descriptor.resource +
+                    descriptor.scale_offset + group * 2u);
+                float bias = cuda_bf16(descriptor.resource +
+                    descriptor.bias_offset + group * 2u);
+                for (int half = 0; half < 64; half += 32) {
+                    int c = cb + half + lane;
+                    uint64_t k = row_base + (uint32_t)c;
+                    uint32_t packed = cuda_load_u32(descriptor.resource +
+                        descriptor.value_offset + (k >> 3u) * 4u);
+                    uint32_t q = (packed >> ((k & 7u) * 4u)) & 15u;
+                    float dequant = __fmul_rn((float)q, scale);
+                    dequant = __fadd_rn(dequant, bias);
+                    float product = __fmul_rn(dequant, input[c]);
+                    acc = __fadd_rn(acc, product);
+                }
+            }
+        } else {
+            for (int c = lane; c < descriptor.cols; c += 32) {
+                uint64_t k = row_base + (uint32_t)c;
+                uint64_t g = k / 64u;
+                uint32_t packed = cuda_load_u32(descriptor.resource +
+                    descriptor.value_offset + (k >> 3u) * 4u);
+                uint32_t q = (packed >> ((k & 7u) * 4u)) & 15u;
+                float scale = cuda_bf16(descriptor.resource +
+                    descriptor.scale_offset + g * 2u);
+                float bias = cuda_bf16(descriptor.resource +
+                    descriptor.bias_offset + g * 2u);
+                float dequant = __fmul_rn((float)q, scale);
+                dequant = __fadd_rn(dequant, bias);
+                float product = __fmul_rn(dequant, input[c]);
+                acc = __fadd_rn(acc, product);
+            }
         }
     }
     unsigned int mask = 0xffffffffu;
@@ -2731,6 +3401,18 @@ static CudaTensor *cuda_tensor(const void *key) {
     return NULL;
 }
 
+static bool cuda_registered_extent(const CudaResource *r, uint64_t off,
+                                   uint64_t bytes) {
+    if (!bytes) return true;
+    if (off > r->nbytes || bytes > r->nbytes - off) return false;
+    if (!r->ranges) return true;
+    for (int i = 0; i < r->registered; i++) {
+        const SaltCudaRange &span = r->ranges[i];
+        if (off >= span.begin && off + bytes <= span.end) return true;
+    }
+    return false;
+}
+
 static int cuda_range(const CudaResource *resource, const void *pointer,
                       size_t nbytes, uint64_t *offset) {
     uintptr_t base, value;
@@ -2741,7 +3423,7 @@ static int cuda_range(const CudaResource *resource, const void *pointer,
         nbytes > resource->nbytes - (value - base))
         return -1;
     *offset = (uint64_t)(value - base);
-    return 0;
+    return cuda_registered_extent(resource, *offset, nbytes) ? 0 : -1;
 }
 
 static int cuda_tensor_sizes(int bits, int R, int C,
@@ -2916,6 +3598,18 @@ extern "C" int salt_gpu_init(void) {
     return 0;
 }
 
+static int cuda_unregister_weight(CudaResource *r) {
+    while (r->registered) {
+        size_t begin = r->ranges ? r->ranges[r->registered - 1].begin : 0;
+        if (cuda_success(cudaHostUnregister((void *)(r->host + begin)),
+                         "cudaHostUnregister weight") != 0) return -1;
+        --r->registered;
+    }
+    r->ranges = NULL;
+    r->registered_bytes = 0;
+    return 0;
+}
+
 extern "C" int salt_gpu_free(void) {
     int failed = 0;
     if (cuda_ready && cuda_success(cudaDeviceSynchronize(),
@@ -2923,10 +3617,7 @@ extern "C" int salt_gpu_free(void) {
         failed = 1;
     for (int i = CUDA_MAX_RESOURCES - 1; i >= 0; i--)
         if (cuda_resources[i].used) {
-            if (cuda_resources[i].registered &&
-                cuda_success(cudaHostUnregister(
-                    (void *)cuda_resources[i].host),
-                    "cudaHostUnregister free") != 0)
+            if (cuda_unregister_weight(&cuda_resources[i]) != 0)
                 failed = 1;
             memset(&cuda_resources[i], 0, sizeof cuda_resources[i]);
         }
@@ -3056,6 +3747,36 @@ extern "C" int salt_gpu_weight_resource_describe(
     return 0;
 }
 
+/* Preserve the original resource base and every canonical tensor offset.
+ * Only the page union actually consumed by the trunk is pinned. Require a
+ * common UVA base; a different alias must never address a registration gap. */
+extern "C" int salt_cuda_register_trunk_ranges(uint32_t id,
+        const SaltCudaRange *ranges, size_t count) {
+    CudaResource *r = cuda_resource_record(SALT_GPU_RESOURCE_TRUNK, id);
+    if (!r || !ranges || !count || count > INT_MAX || cuda_pageable_mmap ||
+        r->active || r->device || r->registered) return -1;
+    r->ranges = ranges;
+    for (size_t i = 0; i < count; ++i) {
+        const SaltCudaRange &s = ranges[i];
+        if (s.resource_id != id || s.begin >= s.end || s.end > r->nbytes ||
+            (i && s.begin < ranges[i-1].end)) goto fail;
+        void *ptr = (void *)(r->host + s.begin), *alias = NULL;
+        if (cuda_success(cudaHostRegister(ptr, s.end - s.begin,
+                cudaHostRegisterMapped), "cudaHostRegister trunk") != 0) goto fail;
+        ++r->registered;
+        r->registered_bytes += s.end - s.begin;
+        if (cuda_success(cudaHostGetDevicePointer(&alias, ptr, 0),
+                "cudaHostGetDevicePointer trunk") != 0 || alias != ptr) goto fail;
+    }
+    r->device = (unsigned char *)r->host;
+    r->policy = SALT_GPU_WEIGHT_ADDRESS_REGISTERED_PERSISTENT;
+    r->active = 1;
+    return 0;
+fail:
+    (void)cuda_unregister_weight(r);
+    return -1;
+}
+
 extern "C" int salt_gpu_weight_resource_activate(
     uint32_t kind, uint32_t resource_id, SaltGpuWeightAddressability policy) {
     CudaResource *resource = cuda_resource_record(kind, resource_id);
@@ -3080,6 +3801,7 @@ extern "C" int salt_gpu_weight_resource_activate(
             return -1;
         }
         resource->registered = 1;
+        resource->registered_bytes = resource->nbytes;
     } else {
         return -1;
     }
@@ -3102,9 +3824,7 @@ extern "C" int salt_gpu_weight_resource_deactivate(
     if (!resource || !resource->active ||
         cuda_success(cudaDeviceSynchronize(),
                      "cudaDeviceSynchronize deactivate") != 0 ||
-        (resource->registered &&
-         cuda_success(cudaHostUnregister((void *)resource->host),
-                      "cudaHostUnregister deactivate") != 0))
+        cuda_unregister_weight(resource) != 0)
         return -1;
     resource->active = 0;
     resource->registered = 0;
@@ -3127,7 +3847,7 @@ extern "C" int salt_gpu_weight_resource_usage(
         if (!resource->active) continue;
         usage->active_resources++;
         if (resource->policy == SALT_GPU_WEIGHT_ADDRESS_REGISTERED_PERSISTENT)
-            usage->registered_bytes += resource->nbytes;
+            usage->registered_bytes += resource->registered_bytes;
         else if (resource->policy == SALT_GPU_WEIGHT_ADDRESS_PAGEABLE)
             usage->pageable_bytes += resource->nbytes;
         if (resource->window_nbytes) {
@@ -5218,8 +5938,16 @@ static const unsigned char *cuda_text_resource_device(
         if (cuda_resources[index].used && cuda_resources[index].active &&
             cuda_resources[index].device &&
             cuda_resources[index].host == spec->base &&
-            cuda_resources[index].nbytes >= spec->nbytes)
-            return cuda_resources[index].device;
+            cuda_resources[index].nbytes >= spec->nbytes) {
+            const CudaResource *r = &cuda_resources[index];
+            if (r->ranges && (!cuda_registered_extent(r, storage->value_offset,
+                    storage->value_bytes) || !cuda_registered_extent(r,
+                    storage->scale_offset, storage->scale_bytes) ||
+                    !cuda_registered_extent(r, storage->bias_offset,
+                    storage->bias_bytes) || storage->auxiliary_bytes ||
+                    storage->auxiliary_2_bytes)) return NULL;
+            return r->device;
+        }
     if (storage->source_class != SALT_TENSOR_SOURCE_SHARED)
         return NULL;
     if (cudaHostGetDevicePointer(&device, (void *)spec->base, 0) != cudaSuccess) {
@@ -5239,12 +5967,14 @@ static int cuda_text_realize_tensor(
         return -1;
     memset(ref, 0, sizeof *ref);
     ref->resource = resource;
+    ref->scale_resource = resource;
+    ref->bias_resource = resource;
     ref->value_offset = tensor->storage.value_offset;
     ref->scale_offset = tensor->storage.scale_offset;
     ref->bias_offset = tensor->storage.bias_offset;
     ref->rows = tensor->rows;
     ref->cols = tensor->cols;
-    ref->encoding = (uint32_t)tensor->storage.encoding;
+    ref->encoding = tensor->storage.encoding;
     return 0;
 }
 
@@ -5482,12 +6212,14 @@ static int cuda_text_selected_refs(const SaltTextVerifyProgram *program,
             return -1;
         memset(&refs[phase], 0, sizeof refs[phase]);
         refs[phase].resource = selected->device_payload;
+        refs[phase].scale_resource = selected->device_payload;
+        refs[phase].bias_resource = selected->device_payload;
         refs[phase].value_offset = storage->value_offset - origin;
         refs[phase].scale_offset = storage->scale_offset - origin;
         refs[phase].bias_offset = storage->bias_offset - origin;
         refs[phase].rows = tensors[phase]->rows;
         refs[phase].cols = tensors[phase]->cols;
-        refs[phase].encoding = (uint32_t)storage->encoding;
+        refs[phase].encoding = storage->encoding;
     }
     return 0;
 }
@@ -5571,6 +6303,8 @@ static int cuda_text_project(
         const float *input, float *output, uint32_t batch) {
     dim3 block(128u, 1u, 1u);
     dim3 grid((ref->rows + 3u) / 4u, batch, 1u);
+    dim3 q4_block(256u, 1u, 1u);
+    dim3 q4_grid((ref->rows + 15u) / 16u, batch, 1u);
     if (!state || !ref || !ref->resource || !input || !output || batch == 0 ||
         ref->rows == 0 || ref->cols == 0)
         return -1;
@@ -5598,10 +6332,22 @@ static int cuda_text_project(
             state->model_gpu_state, state->model_gpu_state_bytes);
     }
     if (ref->encoding == SALT_TENSOR_ENCODING_AFFINE_Q4) {
-        cuda_q4_warp_exact<<<grid, block, 0, state->stream>>>(
-            ref->resource, ref->value_offset, ref->scale_offset,
-            ref->bias_offset, input, output, (int)ref->rows,
-            (int)ref->cols);
+        if (batch >= 8u && batch <= 64u && (ref->cols & 63u) == 0u) {
+            cuda_q4_warp_batch64<<<ref->rows, 512, 0, state->stream>>>(
+                ref->resource, ref->value_offset, ref->scale_offset,
+                ref->bias_offset, input, output, (int)ref->rows,
+                (int)ref->cols, (int)batch);
+        } else if (batch >= 8u && batch <= 512u) {
+            cuda_q4_warp_batch<<<ref->rows, 1024, 0, state->stream>>>(
+                ref->resource, ref->value_offset, ref->scale_offset,
+                ref->bias_offset, input, output, (int)ref->rows,
+                (int)ref->cols, (int)batch);
+        } else {
+            cuda_q4_warp_exact_pair<<<q4_grid, q4_block, 0, state->stream>>>(
+                ref->resource, ref->value_offset, ref->scale_offset,
+                ref->bias_offset, input, output, (int)ref->rows,
+                (int)ref->cols);
+        }
     } else if (ref->encoding == SALT_TENSOR_ENCODING_AFFINE_Q8) {
         cuda_q8_warp_exact<<<grid, block, 0, state->stream>>>(
             ref->resource, ref->value_offset, ref->scale_offset,
@@ -5659,12 +6405,14 @@ static int cuda_text_model_project(void *opaque,
         output_offset > context->state->canonical_bytes)
         return -1;
     ref.resource = (const unsigned char *)view->resource;
+    ref.scale_resource = (const unsigned char *)view->scale_resource;
+    ref.bias_resource = (const unsigned char *)view->bias_resource;
     ref.value_offset = view->value_offset;
     ref.scale_offset = view->scale_offset;
     ref.bias_offset = view->bias_offset;
     ref.rows = view->rows;
     ref.cols = view->cols;
-    ref.encoding = (uint32_t)view->encoding;
+    ref.encoding = view->encoding;
     return cuda_text_project(context->state, &ref,
         (const float *)((const unsigned char *)context->state->canonical.backend +
             input_offset),
@@ -5825,6 +6573,7 @@ static int cuda_text_requirements(
 static void cuda_text_state_release(CudaTextProgramState *state) {
     if (!state) return;
     if (state->stream) (void)cudaStreamSynchronize(state->stream);
+    if (state->route_stream) (void)cudaStreamSynchronize(state->route_stream);
     if (state->model_gpu_ops && state->model_gpu_ops->destroy)
         state->model_gpu_ops->destroy(state->model_gpu_context,
             SALT_TEXT_MODEL_GPU_CUDA, state->model_gpu_state,
@@ -5849,6 +6598,12 @@ static void cuda_text_state_release(CudaTextProgramState *state) {
     if (state->device_source_position)
         (void)cudaFree(state->device_source_position);
     if (state->device_kv) (void)cudaFree(state->device_kv);
+    if (state->route_ready_event)
+        (void)cudaEventDestroy(state->route_ready_event);
+    if (state->route_source_event)
+        (void)cudaEventDestroy(state->route_source_event);
+
+    if (state->route_stream) (void)cudaStreamDestroy(state->route_stream);
     if (state->stream) (void)cudaStreamDestroy(state->stream);
     if (state->device_experts) (void)cudaFree(state->device_experts);
     if (state->canonical.backend)
@@ -5928,6 +6683,8 @@ static int cuda_text_prepare(
     const SaltTensorResourceSpec *expert_resource;
     cudaDeviceProp property;
     cudaFuncAttributes attention_attributes;
+    SaltTensorOrderedReductionDesc reduction_descriptor = {};
+    const char *reduction_realization;
     int device = 0;
     size_t bytes, device_bytes, score_offset, score_floats, score_bytes;
     if (!program || !plan || plan->program != program ||
@@ -5954,6 +6711,55 @@ static int cuda_text_prepare(
             (int)state->attention_dynamic_limit),
             "cudaFuncSetAttribute text attention") != 0)
         return -1;
+    reduction_realization = getenv("SALT_ORDERED_REDUCTION_REALIZATION");
+    reduction_descriptor.realization =
+        SALT_TENSOR_ORDERED_REDUCTION_LEDGER;
+    if (reduction_realization && *reduction_realization) {
+        if (strcmp(reduction_realization, "reference") == 0 ||
+            strcmp(reduction_realization, "0") == 0) {
+            reduction_descriptor.realization =
+                SALT_TENSOR_ORDERED_REDUCTION_REFERENCE;
+        } else if (strcmp(reduction_realization, "ledger") != 0 &&
+                   strcmp(reduction_realization, "1") != 0) {
+            return -1;
+        }
+    }
+    reduction_descriptor.sequence_count = 1u;
+    reduction_descriptor.term_count = program->hidden;
+    reduction_descriptor.tile_terms = program->hidden;
+    reduction_descriptor.producer_width =
+        program->hidden < 256u ? program->hidden : 256u;
+    reduction_descriptor.term_bytes = sizeof(float);
+    if (salt_tensor_ordered_reduction_compile(&state->ordered_reduction,
+            &reduction_descriptor) != 0 ||
+        (state->ordered_reduction.realization ==
+             SALT_TENSOR_ORDERED_REDUCTION_LEDGER &&
+         state->ordered_reduction.scratch_bytes >
+             (size_t)property.sharedMemPerBlock))
+        return -1;
+    reduction_descriptor.sequence_count = 2u;
+    if (salt_tensor_ordered_reduction_compile(
+            &state->combine_ordered_reduction,
+            &reduction_descriptor) != 0 ||
+        (state->combine_ordered_reduction.realization ==
+             SALT_TENSOR_ORDERED_REDUCTION_LEDGER &&
+         (state->combine_ordered_reduction.producer_width < 2u ||
+          state->combine_ordered_reduction.scratch_bytes >
+              (size_t)property.sharedMemPerBlock)))
+        return -1;
+    reduction_descriptor.sequence_count = 1u;
+    reduction_descriptor.term_count = program->layout.maximum_experts;
+    reduction_descriptor.tile_terms = program->layout.maximum_experts;
+    reduction_descriptor.producer_width = program->layout.maximum_experts < 256u
+        ? program->layout.maximum_experts : 256u;
+    if (salt_tensor_ordered_reduction_compile(
+            &state->topk_ordered_reduction,
+            &reduction_descriptor) != 0 ||
+        (state->topk_ordered_reduction.realization ==
+             SALT_TENSOR_ORDERED_REDUCTION_LEDGER &&
+         state->topk_ordered_reduction.scratch_bytes >
+             (size_t)property.sharedMemPerBlock))
+        return -1;
     bytes = (program->layout.total_bytes + 63u) & ~(size_t)63u;
     if (bytes > SIZE_MAX - sizeof(int)) return -1;
     state->status_offset = bytes;
@@ -5976,7 +6782,14 @@ static int cuda_text_prepare(
             "cudaMemset text canonical") != 0 ||
         cuda_success(cudaStreamCreateWithFlags(
             &state->stream, cudaStreamNonBlocking),
-            "cudaStreamCreate text program") != 0)
+            "cudaStreamCreate text program") != 0 ||
+        cuda_success(cudaStreamCreateWithFlags(
+            &state->route_stream, cudaStreamNonBlocking),
+            "cudaStreamCreate text route") != 0 ||
+        cuda_success(cudaEventCreateWithFlags(&state->route_source_event,
+            cudaEventDisableTiming), "cudaEventCreate text route source") != 0 ||
+        cuda_success(cudaEventCreateWithFlags(&state->route_ready_event,
+            cudaEventDisableTiming), "cudaEventCreate text route ready") != 0)
         goto fail;
     state->canonical.nbytes = bytes;
     state->attention_score_workspace = (float *)(void *)(
@@ -6209,6 +7022,7 @@ static int cuda_text_begin_depth(void *backend_state, void *command,
     memset(cmd, 0, sizeof *cmd);
     cuda_text_resource_fence_credit = 0;
     cmd->ffn_norm_wave_layer = UINT32_MAX;
+    cmd->ffn_norm_ledger_layer = UINT32_MAX;
     cmd->resource_layer = UINT32_MAX;
     if (salt_text_attention_score_rows(state->program, source_position,
             maximum_depth, &cmd->attention_score_rows) != 0 ||
@@ -6371,8 +7185,14 @@ static int cuda_text_begin_frontier(
     return 0;
 }
 
-static int cuda_text_launch_status(void) {
-    return cuda_success(cudaGetLastError(), "text program launch");
+static int cuda_text_launch_status(
+        uint32_t layer, uint32_t kind, uint64_t generation) {
+    cudaError_t error = cudaGetLastError();
+    if (error == cudaSuccess) return 0;
+    uint64_t failure_ns = salt_manifest_now_ns();
+    salt_manifest_record(SALT_MANIFEST_EVENT_FAILURE, 0u, 0u, 0u, 1u,
+        layer, kind, (int32_t)error, failure_ns, failure_ns, generation, 0u);
+    return -1;
 }
 
 static int cuda_text_selected_live(const CudaTextProgramState *state,
@@ -6628,12 +7448,24 @@ static int cuda_text_encode_cell(
         break;
     }
     case SALT_TEXT_CELL_PRE_ATTENTION_NORM:
-        cuda_text_rmsnorm_rows<<<input_count, 256, 0, state->stream>>>(
-            cuda_text_f32(state, layout->state_a), hidden,
-            cuda_text_tensor_bytes(&refs->pre_attention_norm),
-            refs->pre_attention_norm.encoding, destination,
-            hidden, input_count, hidden, program->descriptor->norm_epsilon,
-            1, status);
+        if (state->ordered_reduction.realization ==
+                SALT_TENSOR_ORDERED_REDUCTION_LEDGER) {
+            cuda_text_rmsnorm_ledger_rows<<<
+                input_count, state->ordered_reduction.producer_width,
+                state->ordered_reduction.scratch_bytes, state->stream>>>(
+                cuda_text_f32(state, layout->state_a), hidden,
+                cuda_text_tensor_bytes(&refs->pre_attention_norm),
+                refs->pre_attention_norm.encoding, destination,
+                hidden, input_count, hidden,
+                program->descriptor->norm_epsilon, 1, status);
+        } else {
+            cuda_text_rmsnorm_rows<<<input_count, 256, 0, state->stream>>>(
+                cuda_text_f32(state, layout->state_a), hidden,
+                cuda_text_tensor_bytes(&refs->pre_attention_norm),
+                refs->pre_attention_norm.encoding, destination,
+                hidden, input_count, hidden,
+                program->descriptor->norm_epsilon, 1, status);
+        }
         break;
     case SALT_TEXT_CELL_MODEL_LAYER:
         if (cuda_text_encode_model_layer(state, compiled, refs,
@@ -6696,8 +7528,10 @@ static int cuda_text_encode_cell(
                 layout->target_depths),
             input_count,
             compiled->query_width, compiled->kv_width,
+            /* V already owns the raw projection from the ordered copy above.
+             * Its blocks must not reread K while K blocks apply norm/RoPE. */
             program->descriptor->norm_epsilon,
-            attention->shared_kv_projection, attention->raw_values,
+            0, attention->raw_values != 0,
             cuda_text_f32(state, layout->queries),
             cuda_text_f32(state, layout->keys),
             cuda_text_f32(state, layout->values),
@@ -6771,6 +7605,46 @@ static int cuda_text_encode_cell(
                     &args, state->model_gpu_state,
                     state->model_gpu_state_bytes) != 0)
                 return -1;
+#ifdef SALT_CUDA_TILED_PREFILL
+        } else if (cmd->authoritative && cmd->frontier_linear &&
+                   !state->capture_mode && !state->dynamic_experts &&
+                   !cuda_pageable_mmap && input_count > 1u &&
+                   cmd->authoritative_output_rows <= 1u &&
+                   attention->n_kv_heads > 0 &&
+                   attention->n_heads % (2 * attention->n_kv_heads) == 0 &&
+                   attention->head_dim % 128 == 0) {
+            /* Direct multirow prefill only. Captured B1 and TARGET retain
+             * the original kernel, graph node census and ancestry resolver. */
+            CudaPrefillAttention a = {};
+            a.queries = cuda_text_f32(state, layout->queries);
+            a.keys = refs->kv.keys;
+            a.values = refs->kv.values;
+            a.new_keys = cuda_text_f32(state, compiled->tentative_key_offset);
+            a.new_values = cuda_text_f32(state, compiled->tentative_value_offset);
+            a.scores = state->attention_score_workspace;
+            a.output = destination;
+            a.status = status;
+            a.source = cmd->source_position;
+            a.heads = attention->n_heads;
+            a.group = a.heads / attention->n_kv_heads;
+            a.dim = attention->head_dim;
+            a.window = attention->kind == SALT_ATTN_FULL ? 0u : attention->window;
+            a.kv_width = compiled->kv_width;
+            a.mode = refs->kv.private_mode;
+            a.capacity = refs->kv.row_capacity;
+            a.stride = score_rows;
+            a.scale = attention->score_scale;
+            if (compiled->query_width != (uint64_t)a.heads * a.dim ||
+                a.kv_width != (uint64_t)attention->n_kv_heads * a.dim)
+                return -1;
+            const size_t space = state->attention_score_workspace_floats;
+            if ((a.group % 4u == 0u
+                    ? cuda_prefill_tiles<4>(a, input_count, space, state->stream,
+                                            &physical_launches)
+                    : cuda_prefill_tiles<2>(a, input_count, space, state->stream,
+                                            &physical_launches)) != 0)
+                return -1;
+#endif
         } else if (score_bytes <= state->attention_dynamic_limit)
             cuda_text_attention_body<<<input_count * attention->n_heads, 256,
                 score_bytes, state->stream>>>(
@@ -6839,7 +7713,8 @@ static int cuda_text_encode_cell(
                     cuda_text_f32(state, compiled->tentative_value_offset),
                     task_first, wave_tasks, score_rows,
                     state->attention_score_workspace, destination, status);
-                if (cuda_text_launch_status() != 0 ||
+                if (cuda_text_launch_status(cell->layer, cell->kind,
+                        cmd->generation) != 0 ||
                     physical_launches > UINT32_MAX - 2u)
                     return -1;
                 physical_launches += 2u;
@@ -6855,25 +7730,61 @@ static int cuda_text_encode_cell(
         cmd->stats.projection_dispatches++;
         break;
     case SALT_TEXT_CELL_ATTENTION_COMBINE:
-        cuda_text_residual_postnorm_rows<<<input_count, 256, 0,
-            state->stream>>>(cuda_text_f32(state, layout->state_a),
-            cuda_text_f32(state, layout->branch),
-            cuda_text_tensor_bytes(&refs->post_attention_norm),
-            refs->post_attention_norm.encoding, destination,
-            input_count, hidden, program->descriptor->norm_epsilon,
-            layer_plan->residual_postnorm, status);
+        if (layer_plan->residual_postnorm &&
+            state->ordered_reduction.realization ==
+                SALT_TENSOR_ORDERED_REDUCTION_LEDGER) {
+            cuda_text_residual_postnorm_ledger_rows<<<
+                input_count, state->ordered_reduction.producer_width,
+                state->ordered_reduction.scratch_bytes, state->stream>>>(
+                cuda_text_f32(state, layout->state_a),
+                cuda_text_f32(state, layout->branch),
+                cuda_text_tensor_bytes(&refs->post_attention_norm),
+                refs->post_attention_norm.encoding, destination,
+                input_count, hidden, program->descriptor->norm_epsilon,
+                status);
+        } else {
+            cuda_text_residual_postnorm_rows<<<input_count, 256, 0,
+                state->stream>>>(cuda_text_f32(state, layout->state_a),
+                cuda_text_f32(state, layout->branch),
+                cuda_text_tensor_bytes(&refs->post_attention_norm),
+                refs->post_attention_norm.encoding, destination,
+                input_count, hidden, program->descriptor->norm_epsilon,
+                layer_plan->residual_postnorm, status);
+        }
         break;
     case SALT_TEXT_CELL_DENSE_NORM:
         if (cmd->ffn_norm_wave_layer != UINT32_MAX) return -1;
-        cuda_text_rmsnorm_pair_rows<<<dim3(input_count, 2u, 1u), 256,
-            0, state->stream>>>(cuda_text_f32(state, layout->state_b), hidden,
-            cuda_text_tensor_bytes(&refs->pre_ffn_norm_1),
-            refs->pre_ffn_norm_1.encoding,
-            cuda_text_tensor_bytes(&refs->pre_ffn_norm_2),
-            refs->pre_ffn_norm_2.encoding,
-            cuda_text_f32(state, layout->normalized),
-            cuda_text_f32(state, layout->combine_a), hidden,
-            input_count, hidden, program->descriptor->norm_epsilon, status);
+        if (!layer_plan->pinned && layer_plan->router_rmsnorm &&
+            state->ordered_reduction.realization ==
+                SALT_TENSOR_ORDERED_REDUCTION_LEDGER) {
+            cuda_text_ffn_norm_ledger_rows<<<
+                input_count, state->ordered_reduction.producer_width,
+                state->ordered_reduction.scratch_bytes, state->stream>>>(
+                cuda_text_f32(state, layout->state_b), hidden,
+                cuda_text_tensor_bytes(&refs->pre_ffn_norm_1),
+                refs->pre_ffn_norm_1.encoding,
+                cuda_text_tensor_bytes(&refs->pre_ffn_norm_2),
+                refs->pre_ffn_norm_2.encoding,
+                cuda_text_tensor_f32(&refs->router_scale),
+                cuda_text_f32(state, layout->normalized),
+                cuda_text_f32(state, layout->combine_a),
+                cuda_text_f32(state, layout->router_input), hidden,
+                input_count, hidden, program->descriptor->norm_epsilon,
+                status);
+            cmd->ffn_norm_ledger_layer = cell->layer;
+        } else {
+            cuda_text_rmsnorm_pair_rows<<<dim3(input_count, 2u, 1u), 256,
+                0, state->stream>>>(
+                cuda_text_f32(state, layout->state_b), hidden,
+                cuda_text_tensor_bytes(&refs->pre_ffn_norm_1),
+                refs->pre_ffn_norm_1.encoding,
+                cuda_text_tensor_bytes(&refs->pre_ffn_norm_2),
+                refs->pre_ffn_norm_2.encoding,
+                cuda_text_f32(state, layout->normalized),
+                cuda_text_f32(state, layout->combine_a), hidden,
+                input_count, hidden, program->descriptor->norm_epsilon,
+                status);
+        }
         cmd->ffn_norm_wave_layer = cell->layer;
         break;
     case SALT_TEXT_CELL_DENSE_GATE: {
@@ -6932,7 +7843,9 @@ static int cuda_text_encode_cell(
         cmd->stats.projection_dispatches++;
         break;
     case SALT_TEXT_CELL_ROUTER_INPUT:
-        if (!layer_plan->router_rmsnorm) {
+        if (cmd->ffn_norm_ledger_layer == cell->layer) {
+            physical_launches = 0u;
+        } else if (!layer_plan->router_rmsnorm) {
             cuda_text_rmsnorm_rows<<<input_count, 256, 0, state->stream>>>(
                 cuda_text_f32(state, layout->state_b), hidden,
                 cuda_text_tensor_bytes(&refs->pre_ffn_norm_2),
@@ -6956,6 +7869,7 @@ static int cuda_text_encode_cell(
     case SALT_TEXT_CELL_ROUTED_NORM:
         if (cmd->ffn_norm_wave_layer == cell->layer) {
             cmd->ffn_norm_wave_layer = UINT32_MAX;
+            cmd->ffn_norm_ledger_layer = UINT32_MAX;
         } else {
             cuda_text_rmsnorm_rows<<<input_count, 256, 0, state->stream>>>(
                 cuda_text_f32(state, layout->state_b), hidden,
@@ -6993,26 +7907,62 @@ static int cuda_text_encode_cell(
                     &args, state->model_gpu_state,
                     state->model_gpu_state_bytes) != 0)
                 return -1;
+            if (state->dynamic_experts && !state->capture_mode) {
+                if (cmd->route_event_armed ||
+                    cmd->stats.backend_route_events == UINT32_MAX ||
+                    cuda_success(cudaEventRecord(
+                        state->route_source_event, state->stream),
+                        "cudaEventRecord text route source") != 0)
+                    return -1;
+                cmd->route_event_armed = 1u;
+                cmd->stats.backend_route_events++;
+            }
         } else {
-            cuda_text_topk_rows<<<input_count, 1, 0, state->stream>>>(
-                cuda_text_f32(state, layout->router_logits),
-                cuda_text_tensor_f32(&refs->per_expert_scale),
-                cuda_text_i32(state, layout->selected_experts),
-                cuda_text_f32(state, layout->selected_weights), input_count,
-                experts, topk, status);
-            cuda_text_group_maps<<<1, 1, 0, state->stream>>>(
-                cuda_text_i32(state, layout->selected_experts), input_count,
-                experts, topk,
-                cuda_text_i32(state, layout->grouped_to_canonical),
-                cuda_text_i32(state, layout->canonical_to_grouped),
-                cuda_text_i32(state, layout->tensor_row), status);
-            cuda_text_routed_gather<<<
-                (unsigned int)(((size_t)jobs * hidden + 255u) / 256u), 256,
-                0, state->stream>>>(
-                cuda_text_i32(state, layout->grouped_to_canonical),
-                cuda_text_f32(state, layout->combine_a),
-                cuda_text_f32(state, layout->routed_input), jobs, topk,
-                hidden, status);
+            if (state->topk_ordered_reduction.realization ==
+                    SALT_TENSOR_ORDERED_REDUCTION_LEDGER) {
+                cuda_text_topk_ledger_rows<<<
+                    input_count,
+                    state->topk_ordered_reduction.producer_width,
+                    state->topk_ordered_reduction.scratch_bytes,
+                    state->stream>>>(
+                    cuda_text_f32(state, layout->router_logits),
+                    cuda_text_tensor_f32(&refs->per_expert_scale),
+                    cuda_text_i32(state, layout->selected_experts),
+                    cuda_text_f32(state, layout->selected_weights),
+                    input_count, experts, topk, status);
+            } else {
+                cuda_text_topk_rows<<<input_count, 1, 0, state->stream>>>(
+                    cuda_text_f32(state, layout->router_logits),
+                    cuda_text_tensor_f32(&refs->per_expert_scale),
+                    cuda_text_i32(state, layout->selected_experts),
+                    cuda_text_f32(state, layout->selected_weights),
+                    input_count, experts, topk, status);
+            }
+            if (state->dynamic_experts && !state->capture_mode) {
+                if (cmd->route_event_armed ||
+                    cmd->stats.backend_route_events == UINT32_MAX ||
+                    cuda_success(cudaEventRecord(
+                        state->route_source_event, state->stream),
+                        "cudaEventRecord text route source") != 0)
+                    return -1;
+                cmd->route_event_armed = 1u;
+                cmd->stats.backend_route_events++;
+            }
+            if (input_count > 1u) {
+                cuda_text_group_maps<<<1, 1, 0, state->stream>>>(
+                    cuda_text_i32(state, layout->selected_experts), input_count,
+                    experts, topk,
+                    cuda_text_i32(state, layout->grouped_to_canonical),
+                    cuda_text_i32(state, layout->canonical_to_grouped),
+                    cuda_text_i32(state, layout->tensor_row), status);
+                cuda_text_routed_gather<<<
+                    (unsigned int)(((size_t)jobs * hidden + 255u) / 256u), 256,
+                    0, state->stream>>>(
+                    cuda_text_i32(state, layout->grouped_to_canonical),
+                    cuda_text_f32(state, layout->combine_a),
+                    cuda_text_f32(state, layout->routed_input), jobs, topk,
+                    hidden, status);
+            }
         }
         break;
     case SALT_TEXT_CELL_EXPERT_GATE:
@@ -7053,7 +8003,8 @@ static int cuda_text_encode_cell(
         uint32_t cols = phase == 2u ? routed : hidden;
         const float *input = phase == 2u
             ? cuda_text_f32(state, layout->routed_chain)
-            : cuda_text_f32(state, layout->routed_input);
+            : cuda_text_f32(state, input_count == 1u
+                ? layout->combine_a : layout->routed_input);
         if (state->dynamic_experts)
             cmd->expert_chain_mask |= phase == 2u ? 8u : (1u << phase);
         if (input_count == 1u && phase < 2u) {
@@ -7076,7 +8027,7 @@ static int cuda_text_encode_cell(
                     jobs, topk, input, destination,
                     cuda_text_f32(state,
                         program->dispatch.cells[gate_cell + 1u].destination_offset),
-                    rows, cols, status);
+                    rows, cols, input_count == 1u, status);
             } else physical_launches = 0u;
         } else {
             cuda_text_expert_q4_matrix<<<
@@ -7084,7 +8035,7 @@ static int cuda_text_encode_cell(
                 state->stream>>>(state->device_experts, cell->layer, phase,
                 cuda_text_i32(state, layout->selected_experts),
                 cuda_text_i32(state, layout->grouped_to_canonical), jobs,
-                input, destination, rows, cols, status);
+                input, destination, input_count == 1u, rows, cols, status);
         }
         if (phase == 2u) cmd->stats.expert_down_dispatches++;
         else cmd->stats.expert_gate_up_dispatches++;
@@ -7157,6 +8108,24 @@ static int cuda_text_encode_cell(
                 cuda_text_f32(state, layout->dense_output),
                 cuda_text_f32(state, layout->routed_output), destination,
                 elements, mode, status);
+        } else if (state->combine_ordered_reduction.realization ==
+                       SALT_TENSOR_ORDERED_REDUCTION_LEDGER) {
+            cuda_text_parallel_combine_ledger_rows<<<
+                input_count,
+                state->combine_ordered_reduction.producer_width,
+                state->combine_ordered_reduction.scratch_bytes,
+                state->stream>>>(cuda_text_f32(state, layout->state_b),
+                cuda_text_f32(state, layout->dense_output),
+                cuda_text_f32(state, layout->routed_output),
+                cuda_text_tensor_f32(&refs->post_ffn_norm_1),
+                cuda_text_tensor_f32(&refs->post_ffn_norm_2),
+                cuda_text_tensor_f32(&refs->post_ffn_norm),
+                cuda_text_f32(state, layout->combine_a),
+                cuda_text_f32(state, layout->combine_b), destination,
+                input_count, hidden, program->descriptor->norm_epsilon, 1.0f,
+                layer_plan->final_layer_scale
+                    ? cuda_text_tensor_f32(&refs->layer_scalar) : NULL,
+                status);
         } else {
             cuda_text_parallel_combine_rows<<<input_count, 256, 0,
                 state->stream>>>(cuda_text_f32(state, layout->state_b),
@@ -7174,7 +8143,20 @@ static int cuda_text_encode_cell(
         }
         break;
     case SALT_TEXT_CELL_FINAL_NORM:
-        if (count > 0)
+        if (count > 0 &&
+            state->ordered_reduction.realization ==
+                SALT_TENSOR_ORDERED_REDUCTION_LEDGER) {
+            cuda_text_rmsnorm_ledger_rows<<<
+                count, state->ordered_reduction.producer_width,
+                state->ordered_reduction.scratch_bytes, state->stream>>>(
+                cuda_text_f32(state, layout->state_a) +
+                    (size_t)output_first * hidden,
+                hidden, cuda_text_tensor_bytes(&state->final_norm),
+                state->final_norm.encoding,
+                destination + (size_t)output_first * hidden,
+                hidden, count, hidden, program->descriptor->norm_epsilon,
+                1, status);
+        } else if (count > 0) {
             cuda_text_rmsnorm_rows<<<count, 256, 0, state->stream>>>(
                 cuda_text_f32(state, layout->state_a) +
                     (size_t)output_first * hidden,
@@ -7183,8 +8165,9 @@ static int cuda_text_encode_cell(
                 destination + (size_t)output_first * hidden,
                 hidden, count, hidden, program->descriptor->norm_epsilon,
                 1, status);
-        else
+        } else {
             physical_launches = 0u;
+        }
         break;
     case SALT_TEXT_CELL_FINAL_HEAD:
         if (count > 0) {
@@ -7204,25 +8187,30 @@ static int cuda_text_encode_cell(
         float cap = program->layers[program->layer_count - 1u].descriptor->
             plan->logit_softcap;
         size_t elements = (size_t)count * program->vocabulary;
-        if (cap > 0.0f && isfinite(cap) && elements > 0)
+        if (elements == 0u) {
+            physical_launches = 0u;
+        } else if (cap > 0.0f && isfinite(cap)) {
             cuda_text_softcap<<<(unsigned int)((elements + 255u) / 256u), 256,
                 0, state->stream>>>(
                 destination + (size_t)output_first * program->vocabulary,
                 elements, cap, status);
-        else if (!(cap == 0.0f) || !isfinite(cap))
+        } else if (!(cap == 0.0f) || !isfinite(cap)) {
             return -1;
-        else
+        } else {
             physical_launches = 0u;
+        }
         break;
     }
     default:
         return -1;
     }
-    if (cuda_text_launch_status() != 0) return -1;
+    if (cuda_text_launch_status(cell->layer, cell->kind,
+            cmd->generation) != 0)
+        return -1;
     if (cell->kind == SALT_TEXT_CELL_ROUTED_NORM) {
         physical_launches = 0u;
     } else if (cell->kind == SALT_TEXT_CELL_ROUTER_TOPK) {
-        physical_launches = 4u;
+        physical_launches = input_count == 1u ? 2u : 4u;
     } else {
         const CudaTextTensorRef *projection = NULL;
         switch (cell->kind) {
@@ -7311,7 +8299,9 @@ static int cuda_text_dependency_barrier(
             unsigned char *host = (unsigned char *)state->canonical.contents;
             uint32_t occupancies[CUDA_TEXT_EXPERTS] = {0};
             uint32_t jobs, experts, topk;
-            size_t bytes;
+            size_t bytes, observer_weight_bytes = 0u;
+            size_t observer_state_bytes = 0u;
+            uint64_t route_begin;
             if (!plan || upcoming->layer >= state->program->layer_count ||
                 plan->n_experts < 1 ||
                 plan->n_experts > (int)CUDA_TEXT_EXPERTS ||
@@ -7324,18 +8314,74 @@ static int cuda_text_dependency_barrier(
                 return -1;
             jobs = cmd->input_count * topk;
             bytes = (size_t)jobs * sizeof(int32_t);
+            if (state->program->descriptor->observer) {
+                if (state->program->hidden == 0u ||
+                    cmd->input_count > SIZE_MAX / state->program->hidden ||
+                    (size_t)cmd->input_count * state->program->hidden >
+                        SIZE_MAX / sizeof(float))
+                    return -1;
+                observer_weight_bytes = (size_t)jobs * sizeof(float);
+                observer_state_bytes = (size_t)cmd->input_count *
+                    state->program->hidden * sizeof(float);
+            }
+            route_begin = salt_manifest_now_ns();
             if (!jobs || jobs > state->selected_job_capacity ||
+                !cmd->route_event_armed || !state->route_stream ||
+                !state->route_source_event || !state->route_ready_event ||
                 layout->selected_experts > state->canonical_bytes ||
                 bytes > state->canonical_bytes - layout->selected_experts ||
                 cmd->request_count || cmd->expert_chain_mask ||
+                cuda_success(cudaStreamWaitEvent(state->route_stream,
+                    state->route_source_event, 0u),
+                    "cudaStreamWaitEvent text route source") != 0 ||
                 cuda_success(cudaMemcpyAsync(
                     host + layout->selected_experts,
                     cuda_text_bytes(state, layout->selected_experts), bytes,
-                    cudaMemcpyDeviceToHost, state->stream),
+                    cudaMemcpyDeviceToHost, state->route_stream),
                     "cudaMemcpy text selected IDs") != 0 ||
-                cuda_success(cudaStreamSynchronize(state->stream),
-                    "cudaStreamSynchronize text resource prefix") != 0)
+                (state->program->descriptor->observer &&
+                 (layout->selected_weights > state->canonical_bytes ||
+                  observer_weight_bytes > state->canonical_bytes -
+                    layout->selected_weights ||
+                  layout->state_b > state->canonical_bytes ||
+                  observer_state_bytes > state->canonical_bytes -
+                    layout->state_b ||
+                  (upcoming->layer > 0u &&
+                   (layout->state_a > state->canonical_bytes ||
+                    observer_state_bytes > state->canonical_bytes -
+                        layout->state_a)) ||
+                  cuda_success(cudaMemcpyAsync(
+                    host + layout->selected_weights,
+                    cuda_text_bytes(state, layout->selected_weights),
+                    observer_weight_bytes, cudaMemcpyDeviceToHost,
+                    state->route_stream),
+                    "cudaMemcpy text selected weights") != 0 ||
+                  cuda_success(cudaMemcpyAsync(
+                    host + layout->state_b,
+                    cuda_text_bytes(state, layout->state_b),
+                    observer_state_bytes, cudaMemcpyDeviceToHost,
+                    state->route_stream),
+                    "cudaMemcpy text prefix post-attention witness") != 0 ||
+                  (upcoming->layer > 0u &&
+                   cuda_success(cudaMemcpyAsync(
+                    host + layout->state_a,
+                    cuda_text_bytes(state, layout->state_a),
+                    observer_state_bytes, cudaMemcpyDeviceToHost,
+                    state->route_stream),
+                    "cudaMemcpy text prefix post-layer witness") != 0))) ||
+                cuda_success(cudaEventRecord(state->route_ready_event,
+                    state->route_stream),
+                    "cudaEventRecord text route ready") != 0 ||
+                cuda_success(cudaEventSynchronize(state->route_ready_event),
+                    "cudaEventSynchronize text route ready") != 0)
                 return -1;
+            salt_manifest_record(SALT_MANIFEST_EVENT_ROUTE_COPY, 0u, 0u,
+                0u, jobs, upcoming->layer, (uint32_t)upcoming->kind, 0,
+                route_begin, salt_manifest_now_ns(), cmd->generation, 0u);
+            cmd->route_event_armed = 0u;
+            if (cmd->stats.backend_route_async_copies == UINT32_MAX)
+                return -1;
+            cmd->stats.backend_route_async_copies++;
             const int32_t *selected = (const int32_t *)(const void *)(
                 host + layout->selected_experts);
             for (uint32_t row = 0; row < cmd->input_count; row++)
@@ -7347,6 +8393,28 @@ static int cuda_text_dependency_barrier(
                         return -1;
                     occupancies[(uint32_t)expert]++;
                 }
+            if (state->program->descriptor->observer) {
+                SaltTextModelObservation observation;
+                memset(&observation, 0, sizeof observation);
+                observation.kind = SALT_TEXT_MODEL_OBSERVE_RESOURCE_PREFIX;
+                observation.source_position = cmd->source_position;
+                observation.layer = upcoming->layer;
+                observation.row_count = cmd->input_count;
+                observation.hidden = state->program->hidden;
+                observation.topk = topk;
+                observation.selected_experts = selected;
+                observation.selected_weights =
+                    (const float *)(const void *)(host +
+                        layout->selected_weights);
+                observation.post_attention =
+                    (const float *)(const void *)(host + layout->state_b);
+                observation.post_layer = upcoming->layer > 0u
+                    ? (const float *)(const void *)(host + layout->state_a)
+                    : NULL;
+                state->program->descriptor->observer(
+                    state->program->descriptor->observer_context,
+                    &observation);
+            }
             cmd->request_count = 0;
             for (uint32_t expert = 0; expert < experts; expert++) {
                 uint32_t population = occupancies[expert];
@@ -7357,10 +8425,12 @@ static int cuda_text_dependency_barrier(
             }
             if (cmd->request_count == 0)
                 return -1;
-            /* This stream synchronization already fenced every prior
-             * selected-resource consumer.  The immediately following cache
-             * acquire may consume that proof instead of issuing a redundant
-             * device-wide synchronization before slot retirement. */
+            /* The route-source event is ordered after every prior-layer
+             * selected-resource consumer and before only current-layer dense
+             * trunk work.  Waiting for its route-copy branch therefore proves
+             * prior consumers complete without draining the independent dense
+             * tail.  The cache acquire may consume that proof instead of
+             * issuing a redundant device-wide synchronization. */
             cuda_text_resource_fence_credit = 1;
             cmd->resource_layer = upcoming->layer;
             cmd->resource_pending = 1u;
@@ -7498,6 +8568,9 @@ static int cuda_text_extent_stats_add(
     ADD_U64(area_output_row_tiles);
     ADD_U64(area_candidate_output_tiles);
     ADD_U32(backend_template_reuses);
+    ADD_U32(backend_route_events);
+    ADD_U32(backend_route_async_copies);
+    ADD_U32(backend_route_main_stream_syncs);
     if (graph->stats.backend_selected_jobs > cmd->stats.backend_selected_jobs)
         cmd->stats.backend_selected_jobs = graph->stats.backend_selected_jobs;
     if (UINT32_MAX - cmd->stats.backend_physical_kernel_nodes <
@@ -7537,7 +8610,7 @@ static int cuda_text_encode_extent(void *backend_state, void *command,
         cmd->frontier_linear &&
         input_count <= CUDA_TEXT_GRAPH_COUNT &&
         cmd->authoritative_output_rows == input_count) {
-        CudaTextExtentGraph *graph = NULL;
+        CudaTextExtentGraph *graph = NULL, *tail_graph = NULL;
         const SaltTextExecutionCell *first =
             &program->dispatch.cells[first_cell];
         const SaltTextExecutionCell *last =
@@ -7553,7 +8626,35 @@ static int cuda_text_encode_extent(void *backend_state, void *command,
                 break;
             }
         }
-        if (!graph || !graph->executable) goto extent_fallback;
+        if (!graph) {
+            for (uint32_t extent = 0;
+                 extent < state->extent_graph_count && !graph; extent++) {
+                CudaTextExtentGraph *candidate =
+                    &state->extent_graphs[input_count - 1u][extent];
+                uint32_t tail_first;
+                if (candidate->first_cell != first_cell ||
+                    candidate->cell_count >= cell_count)
+                    continue;
+                tail_first = first_cell + candidate->cell_count;
+                if (program->dispatch.cells[tail_first - 1u].kind !=
+                        SALT_TEXT_CELL_ROUTER_TOPK)
+                    continue;
+                for (uint32_t tail = 0;
+                     tail < state->extent_graph_count; tail++) {
+                    CudaTextExtentGraph *next =
+                        &state->extent_graphs[input_count - 1u][tail];
+                    if (next->first_cell == tail_first &&
+                        candidate->cell_count + next->cell_count == cell_count) {
+                        graph = candidate;
+                        tail_graph = next;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!graph || !graph->executable ||
+            (tail_graph && !tail_graph->executable))
+            goto extent_fallback;
         if (last->completion_epoch <= cmd->highest_completion)
             return -1;
         if (first->dependency_epoch > 0u) {
@@ -7581,10 +8682,44 @@ static int cuda_text_encode_extent(void *backend_state, void *command,
                     "cudaGraphExecKernelNodeSetParams text extent attention") != 0)
                 return -1;
         }
+        uint64_t manifest_begin = salt_manifest_now_ns();
         if (cuda_success(cudaGraphLaunch(graph->executable, state->stream),
                 "cudaGraphLaunch text extent") != 0 ||
             cuda_text_extent_stats_add(cmd, graph) != 0)
             return -1;
+        salt_manifest_record(SALT_MANIFEST_EVENT_CUDA_GRAPH, 0u, 0u,
+            graph->first_cell, graph->cell_count, first->layer,
+            (uint32_t)first->kind, 0, manifest_begin,
+            salt_manifest_now_ns(), cmd->generation, 0u);
+        if (tail_graph || (state->dynamic_experts &&
+                program->dispatch.cells[
+                    graph->first_cell + graph->cell_count - 1u].kind ==
+                    SALT_TEXT_CELL_ROUTER_TOPK)) {
+            if (cmd->route_event_armed ||
+                cmd->stats.backend_route_events == UINT32_MAX ||
+                cuda_success(cudaEventRecord(
+                    state->route_source_event, state->stream),
+                    "cudaEventRecord text route extent") != 0)
+                return -1;
+            cmd->route_event_armed = 1u;
+            cmd->stats.backend_route_events++;
+        }
+        if (tail_graph) {
+            const SaltTextExecutionCell *tail_first;
+            uint64_t tail_begin;
+            if (tail_graph->attention_nodes != 0u) return -1;
+            tail_first = &program->dispatch.cells[tail_graph->first_cell];
+            tail_begin = salt_manifest_now_ns();
+            if (cuda_success(cudaGraphLaunch(
+                    tail_graph->executable, state->stream),
+                    "cudaGraphLaunch text route tail") != 0 ||
+                cuda_text_extent_stats_add(cmd, tail_graph) != 0)
+                return -1;
+            salt_manifest_record(SALT_MANIFEST_EVENT_CUDA_GRAPH, 0u, 0u,
+                tail_graph->first_cell, tail_graph->cell_count,
+                tail_first->layer, (uint32_t)tail_first->kind, 0,
+                tail_begin, salt_manifest_now_ns(), cmd->generation, 0u);
+        }
         if (first->kind == SALT_TEXT_CELL_EXPERT_GATE)
             cmd->expert_chain_mask = 15u;
         cmd->barrier_count += barriers;
@@ -7643,7 +8778,8 @@ static int cuda_text_submit(void *backend_state, void *command) {
         !cmd->begun || cmd->submitted ||
         (state->dynamic_experts &&
          (cmd->resource_pending || cmd->request_count ||
-          cmd->expert_chain_mask || cmd->resource_layer != UINT32_MAX)) ||
+          cmd->expert_chain_mask || cmd->route_event_armed ||
+          cmd->resource_layer != UINT32_MAX)) ||
         cmd->next_cell != state->program->dispatch.cell_count ||
         cmd->encoded_cells != state->program->dispatch.cell_count)
         return -1;
@@ -7671,9 +8807,13 @@ static int cuda_text_submit(void *backend_state, void *command) {
                     "cudaGraphExecKernelNodeSetParams text attention") != 0)
                 return -1;
         }
+        uint64_t manifest_begin = salt_manifest_now_ns();
         if (cuda_success(cudaGraphLaunch(graph->executable, state->stream),
-                "cudaGraphLaunch text") != 0)
+                "cudaGraphLaunch text extent") != 0)
             return -1;
+        salt_manifest_record(SALT_MANIFEST_EVENT_CUDA_GRAPH, 0u, 0u,
+            0u, state->program->dispatch.cell_count, UINT32_MAX, 0u, 0,
+            manifest_begin, salt_manifest_now_ns(), cmd->generation, 0u);
         cmd->stats = graph->stats;
         cmd->stats.backend_graph_count = state->graphs_ready;
         cmd->stats.backend_graph_launches = 1u;
@@ -7698,7 +8838,8 @@ static int cuda_text_submit(void *backend_state, void *command) {
                 (const float *)state->canonical.backend,
                 cmd->source_position, cmd->input_count,
                 (const int *)cuda_text_bytes(state, state->status_offset));
-        if (cuda_text_launch_status() != 0)
+        if (cuda_text_launch_status(UINT32_MAX,
+                SALT_TEXT_CELL_MODEL_LAYER, cmd->generation) != 0)
             return -1;
         cmd->stats.backend_physical_kernel_nodes++;
         cmd->stats.backend_host_kernel_launch_calls++;
@@ -7741,7 +8882,8 @@ static int cuda_text_capture_nodes(
     if (target->kernel_nodes == 0u) return -1;
     if (state->model_gpu_ops && state->model_gpu_ops->attention)
         return target->attention_node_count == 0u ? 0 : -1;
-    return target->attention_node_count == CUDA_TEXT_LAYERS ? 0 : -1;
+    return target->attention_node_count == state->program->layer_count
+        ? 0 : -1;
 }
 
 static int cuda_text_capture_graphs(
@@ -7866,12 +9008,28 @@ static int cuda_text_capture_extent_graphs(
     if (graph_batches == 0u) return -1;
     while (cursor < plan->assignment_count) {
         uint32_t count = plan->assignments[cursor].gpu_traversal_count;
-        if (count == 0u || count > plan->assignment_count - cursor ||
-            extents >= CUDA_TEXT_MAX_EXTENTS)
+        uint32_t split = UINT32_MAX;
+        if (count == 0u || count > plan->assignment_count - cursor)
             return -1;
-        extent_first[extents] = cursor;
-        extent_count[extents] = count;
-        extents++;
+        for (uint32_t offset = 0u; offset + 1u < count; offset++)
+            if (program->dispatch.cells[cursor + offset].kind ==
+                    SALT_TEXT_CELL_ROUTER_TOPK) {
+                split = offset + 1u;
+                break;
+            }
+        if (split != UINT32_MAX) {
+            if (extents > CUDA_TEXT_MAX_EXTENTS - 2u)
+                return -1;
+            extent_first[extents] = cursor;
+            extent_count[extents++] = split;
+            extent_first[extents] = cursor + split;
+            extent_count[extents++] = count - split;
+        } else {
+            if (extents >= CUDA_TEXT_MAX_EXTENTS)
+                return -1;
+            extent_first[extents] = cursor;
+            extent_count[extents++] = count;
+        }
         cursor += count;
     }
     if (cursor != plan->assignment_count || extents == 0u)
@@ -7969,10 +9127,13 @@ static int cuda_text_finish(
     CudaTextProgramState *state = (CudaTextProgramState *)backend_state;
     CudaTextProgramCommand *cmd = (CudaTextProgramCommand *)command;
     const int *status;
+    uint64_t copy_bytes = sizeof(int), manifest_begin;
+    int wait_status;
     if (!state || state->magic != CUDA_TEXT_STATE_MAGIC || !cmd ||
         !cmd->submitted || cmd->finished || !view || !stats ||
         !state->canonical.contents || !state->canonical.backend)
         return -1;
+    manifest_begin = salt_manifest_now_ns();
     if (cmd->authoritative) {
         uint32_t rows = cmd->authoritative_output_rows;
         size_t offset = state->program->layout.position_logits +
@@ -7988,6 +9149,7 @@ static int cuda_text_finish(
                 bytes, cudaMemcpyDeviceToHost, state->stream),
                 "cudaMemcpy text authoritative logits") != 0))
             return -1;
+        copy_bytes += bytes;
     } else {
         for (uint32_t index = 0; index < cmd->touched_span_count; index++) {
             const SaltTextTouchedSpan *span = &cmd->touched_spans[index];
@@ -7999,25 +9161,81 @@ static int cuda_text_finish(
                     span->bytes, cudaMemcpyDeviceToHost, state->stream),
                     "cudaMemcpy text touched span") != 0)
                 return -1;
+            copy_bytes += span->bytes;
         }
+    }
+    if (state->program->descriptor->observer) {
+        const SaltTextCanonicalLayout *layout = &state->program->layout;
+        size_t witness_bytes;
+        if (state->program->hidden == 0u ||
+            cmd->input_count > SIZE_MAX / state->program->hidden ||
+            (size_t)cmd->input_count * state->program->hidden >
+                SIZE_MAX / sizeof(float))
+            return -1;
+        witness_bytes = (size_t)cmd->input_count * state->program->hidden *
+            sizeof(float);
+        if (layout->state_a > state->canonical_bytes ||
+            witness_bytes > state->canonical_bytes - layout->state_a ||
+            layout->final_state > state->canonical_bytes ||
+            witness_bytes > state->canonical_bytes - layout->final_state ||
+            cuda_success(cudaMemcpyAsync(
+                (unsigned char *)state->canonical.contents + layout->state_a,
+                (const unsigned char *)state->canonical.backend + layout->state_a,
+                witness_bytes, cudaMemcpyDeviceToHost, state->stream),
+                "cudaMemcpy text finish post-layer witness") != 0 ||
+            cuda_success(cudaMemcpyAsync(
+                (unsigned char *)state->canonical.contents + layout->final_state,
+                (const unsigned char *)state->canonical.backend +
+                    layout->final_state,
+                witness_bytes, cudaMemcpyDeviceToHost, state->stream),
+                "cudaMemcpy text finish normalized witness") != 0)
+            return -1;
+        copy_bytes += (uint64_t)witness_bytes * 2u;
     }
     if (cuda_success(cudaMemcpyAsync(
             (unsigned char *)state->canonical.contents + state->status_offset,
             (const unsigned char *)state->canonical.backend +
                 state->status_offset,
             sizeof(int), cudaMemcpyDeviceToHost, state->stream),
-            "cudaMemcpy text status") != 0 ||
-        cuda_success(cudaStreamSynchronize(state->stream),
-            "cudaStreamSynchronize text program") != 0)
+            "cudaMemcpy text status") != 0)
         return -1;
+    salt_manifest_record(SALT_MANIFEST_EVENT_CUDA_COPY, 0u, 0u, 0u,
+        cmd->input_count, UINT32_MAX, 0u, 0, manifest_begin,
+        salt_manifest_now_ns(), cmd->generation, copy_bytes);
+    manifest_begin = salt_manifest_now_ns();
+    wait_status = cuda_success(cudaStreamSynchronize(state->stream),
+        "cudaStreamSynchronize text program");
+    salt_manifest_record(SALT_MANIFEST_EVENT_CUDA_WAIT, 0u, 0u, 0u,
+        cmd->input_count, UINT32_MAX, 0u, wait_status, manifest_begin,
+        salt_manifest_now_ns(), cmd->generation, 0u);
+    if (wait_status != 0) return -1;
+
     status = (const int *)((const unsigned char *)state->canonical.contents +
         state->status_offset);
     if (*status != 0) {
-        fprintf(stderr,
-            "gpu-cuda: text finish status=%d source=%u input=%u scores=%u\n",
-            *status, cmd->source_position, cmd->input_count,
-            cmd->attention_score_rows);
+        uint64_t failure_ns = salt_manifest_now_ns();
+        salt_manifest_record(SALT_MANIFEST_EVENT_FAILURE, 0u, 0u, 0u,
+            cmd->input_count, UINT32_MAX, 0u, *status, failure_ns, failure_ns,
+            cmd->generation, cmd->source_position);
         return -1;
+    }
+    if (state->program->descriptor->observer) {
+        const SaltTextCanonicalLayout *layout = &state->program->layout;
+        const unsigned char *host =
+            (const unsigned char *)state->canonical.contents;
+        SaltTextModelObservation observation;
+        memset(&observation, 0, sizeof observation);
+        observation.kind = SALT_TEXT_MODEL_OBSERVE_FINISH;
+        observation.source_position = cmd->source_position;
+        observation.layer = state->program->layer_count - 1u;
+        observation.row_count = cmd->input_count;
+        observation.hidden = state->program->hidden;
+        observation.post_layer =
+            (const float *)(const void *)(host + layout->state_a);
+        observation.final_state =
+            (const float *)(const void *)(host + layout->final_state);
+        state->program->descriptor->observer(
+            state->program->descriptor->observer_context, &observation);
     }
     cmd->stats.final_logits_transfer_bytes =
         (uint64_t)(cmd->authoritative
