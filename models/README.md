@@ -7,8 +7,19 @@ shared engine.
 
 ## Packages
 
-- [Gemma 4 26B-A4B](gemma4-26b-a4b/README.md) — hybrid attention/KV geometry,
-  MLX affine-Q4 and NVFP4 tracks, native server, and CPU/Metal/CUDA/HIP recipes.
+Only the following two models are actively supported. Pass `--backend`
+explicitly: the server default `qwen` selects legacy Qwen3.6.
+
+- [Gemma 4 26B-A4B](gemma4-26b-a4b/README.md) (`--backend gemma4`) — hybrid
+  attention/KV geometry, MLX affine-Q4 and NVFP4 tracks, and persistent sessions.
+- [Qwen4-35B-A3B](../README.md#qwen4-quick-start) (`--backend qwen4`) —
+  authenticated MLX affine-Q4 text package with independent greedy HTTP requests.
+
+### Outside active support
+
+Read the [known defects and precautions](../README.md#packages-outside-active-support)
+before using these packages.
+
 - [LFM2.5-24B-A2B](lfm2-24b-a2b/README.md) — short-convolution/GQA graph,
   affine Q4/Q6 package, tied embedding/head, and bounded expert resources.
 - [Qwen3.6 A3B](qwen36/README.md) — recurrent mindset state, factual KV rows,

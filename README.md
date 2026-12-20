@@ -48,16 +48,35 @@ work orders, deployment notes, transcripts, weights and host-local receipts.
 
 ## Supported model packages
 
-Model weights are not included. Obtain each source separately and follow its
-license.
+**Gemma 4 26B-A4B and Qwen4-35B-A3B are the only actively supported models.**
+Select the backend explicitly when running `server/serve-launch.sh`. Omitting
+`--backend` selects `qwen` (legacy Qwen3.6), **not** Qwen4.
 
-| Package | Native entry | Model-owned contract |
+| Active package | Backend | Scope |
 |---|---|---|
-| [Gemma 4 26B-A4B](models/gemma4-26b-a4b/README.md) | `gemma4-server` via `server/serve-launch.sh` | Hybrid KV, MLX affine Q4 and NVFP4 tracks, CPU/Metal/CUDA/HIP recipes; optional official MTP on registered Spark CUDA |
-| [Qwen4-35B-A3B](models/qwen4-35b-a3b/) | `qwen4-native` via `server/serve-launch.sh --backend qwen4` | Authenticated MLX affine Q4 text model, CPU, mixed Metal and GB10 CUDA; optional CPU/Metal assistant builds |
-| [LFM2.5-24B-A2B](models/lfm2-24b-a2b/README.md) | `lfm-server` | short-convolution/GQA graph, affine Q4/Q6 package, tied embedding/head, bounded experts |
-| [Qwen3.6 A3B](models/qwen36/README.md) | `salt` | recurrent mindset state, factual KV rows, CPU default and bounded Metal prefill policy |
-| [Maple preview](models/maple-preview/README.md) | `maple-server` | INT2 CPU package and native state interface; `runtime_ready=false` |
+| [Gemma 4 26B-A4B](models/gemma4-26b-a4b/README.md) | `--backend gemma4` | Persistent sessions with hybrid KV. MLX affine Q4 and NVFP4 have separate recipes. [Quick start](#gemma-quick-start) |
+| [Qwen4-35B-A3B](models/qwen4-35b-a3b/) | `--backend qwen4` | Independent text requests on CPU or mixed Metal. GB10 CUDA profiles use separate builds. [Quick start](#qwen4-quick-start) |
+
+**Qwen4 HTTP is greedy-only.** Omit `top_p`, `top_k` and `seed`. The
+[request parser](server/model/qwen4_backend.py) can accept these fields
+without applying them. A successful response does not mean sampling took place.
+
+Check reproducibility within the same model, quantization track and package.
+Matching output tokens alone does not prove byte-identical KV or complete state.
+Model weights are not included. Obtain each source separately and follow its license.
+
+### Packages outside active support
+
+> [!WARNING]
+> `runtime_ready` describes whether a package can run. It does not clear the
+> defects below or qualify a package for new deployments.
+
+| Package | Known limitations and precautions |
+|---|---|
+| [Qwen3.6 A3B](models/qwen36/README.md) | **RED — reproducibility.** Serial and chunked PREFILL produced different token IDs and final hidden bytes in a Mac CPU test. Allocation failure can skip penalties or change token selection. Legacy top-p sampling draws against the original mass after trimming candidates. Do not rely on exact replay. |
+| Qwen3.6 HTTP sessions | Idle expiry can delete session files, and deletion errors can go unreported. A rejected request can affect later prompt formatting. Do not rely on expiry for persistence or on deletion success as proof of erasure. |
+| [Maple preview](models/maple-preview/README.md) | `runtime_ready=false`. An interrupted state export can leave a partial file at the final path and block retry. Check export success and validate the artifact before reuse. |
+| [LFM2.5-24B-A2B](models/lfm2-24b-a2b/README.md) | Retained for reference. Outside active support; no specific defect is implied. |
 
 A source or recipe appearing in the tree is not universal certification for every
 context, prompt, host, or backend. Runtime admission is defined by authenticated
