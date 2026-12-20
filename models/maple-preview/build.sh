@@ -7,7 +7,7 @@ OUT=${MAPLE_BIN_DIR:-$ROOT/../bin}
 PYTHON=${SALT_BUILD_PYTHON:-python3}
 mkdir -p "$OUT"
 SOURCES=(models/maple-preview/server.c models/maple-preview/model.c src/model.c
-  src/int2.c src/st.c src/cache.c src/tokenizer.c src/mem.c src/text_verify.c
+  src/int2.c src/st.c src/cache.c src/tokenizer.c src/mem.c src/text_verify.c src/manifest.c
   src/text_verify_cpu.c src/text_exec.c src/text_token.c src/tensorops.c
   src/area_scan.c src/attn.c src/kernels.c src/simd.c src/gpu_stub.c src/bitmath.c
   src/sampling.c src/dpr.c src/dpr_store.c src/dpr_stats.c src/sha256.c)

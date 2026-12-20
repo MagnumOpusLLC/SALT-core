@@ -213,6 +213,28 @@ typedef struct SaltTextDispatchPolicy {
     uint32_t cpu_jobs;
 } SaltTextDispatchPolicy;
 
+typedef enum SaltTextModelObservationKind {
+    SALT_TEXT_MODEL_OBSERVE_RESOURCE_PREFIX = 1,
+    SALT_TEXT_MODEL_OBSERVE_FINISH = 2
+} SaltTextModelObservationKind;
+
+typedef struct SaltTextModelObservation {
+    SaltTextModelObservationKind kind;
+    uint32_t source_position;
+    uint32_t layer;
+    uint32_t row_count;
+    uint32_t hidden;
+    uint32_t topk;
+    const int32_t *selected_experts;
+    const float *selected_weights;
+    const float *post_attention;
+    const float *post_layer;
+    const float *final_state;
+} SaltTextModelObservation;
+
+typedef void (*SaltTextModelObserver)(
+    void *context, const SaltTextModelObservation *observation);
+
 typedef struct SaltTextModelLayerOps {
     int (*validate)(void *context, uint32_t layer,
                     const SaltTextLayerPlan *plan,
@@ -442,6 +464,8 @@ typedef struct SaltTextModelExecDesc {
     SaltTextTensorDesc embedding;
     SaltTextTensorDesc final_norm;
     SaltTextTensorDesc output_head;
+    SaltTextModelObserver observer;
+    void *observer_context;
     const SaltTextModelLayerOps *model_layer_ops;
     const SaltTextModelGpuOps *model_gpu_ops;
     void *model_gpu_context;
@@ -684,6 +708,9 @@ typedef struct SaltTextVerifyBackendStats {
     uint32_t backend_graph_parameter_patches;
     uint32_t backend_physical_kernel_nodes;
     uint32_t backend_host_kernel_launch_calls;
+    uint32_t backend_route_events;
+    uint32_t backend_route_async_copies;
+    uint32_t backend_route_main_stream_syncs;
 } SaltTextVerifyBackendStats;
 
 #define SALT_TEXT_MAX_TOUCHED_SPANS 128u
@@ -996,7 +1023,8 @@ int salt_text_history_refill_candidates(
 enum {
     SALT_TEXT_PROPOSAL_SOURCE_NONE = 0,
     SALT_TEXT_PROPOSAL_SOURCE_HISTORY = 1,
-    SALT_TEXT_PROPOSAL_SOURCE_PROJECTION = 2
+    SALT_TEXT_PROPOSAL_SOURCE_PROJECTION = 2,
+    SALT_TEXT_PROPOSAL_SOURCE_TRAINED_DRAFT = 3
 };
 
 typedef enum SaltTextTokenEpochPhase {
@@ -1108,6 +1136,11 @@ typedef struct SaltTextGenerationBinding {
     SaltAreaNfqMatrix *target_sublane_matrix;
     uint32_t *target_sublane_ready_items;
     uint32_t target_sublane_ready_capacity;
+    /* Optional model-owned causal suffix. The known root is never predicted
+     * again. The callback may write only the following token IDs. */
+    int (*causal_proposal)(void *context, int32_t root, uint32_t position,
+                           uint32_t extra, int32_t *suffix);
+    uint32_t causal_proposal_max; /* total rows including the root */
 } SaltTextGenerationBinding;
 
 typedef struct SaltTextGenerated {

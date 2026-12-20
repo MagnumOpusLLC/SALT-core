@@ -14,6 +14,7 @@
 #include "salt/gpu.h"
 #include "salt/gpu_residency.h"
 #include "salt/gpu_resource.h"
+#include "salt/manifest.h"
 #include "salt/text_verify.h"
 #include "salt/bitmath.h"
 #include "gpu_metal_ops_source.h"
@@ -26,6 +27,175 @@
 #define SALT_METAL_DEFER_EXPERT_RELEASE 0
 #endif
 #include <unistd.h>
+
+static uint64_t _manifest_clock_host_before;
+static uint64_t _manifest_clock_host_after;
+static uint64_t _manifest_clock_cpu;
+static uint64_t _manifest_clock_gpu;
+static uint64_t _manifest_clock_uncertainty;
+static int _manifest_clock_valid;
+static int _manifest_clock_recorded;
+static int _manifest_decode_clock_calibrated;
+static int _selected_residency_enabled;
+static id<MTLResidencySet> _selected_residency_set;
+static uint32_t _selected_residency_count;
+static uint32_t _selected_residency_commits;
+static void metal_manifest_clock_calibrate(void);
+
+static int metal_manifest_stage_active(void) {
+    int active = salt_manifest_current_execution() != 0u &&
+        salt_manifest_current_phase() == SALT_MANIFEST_PHASE_DECODE;
+    if (active && !_manifest_decode_clock_calibrated) {
+        /* One paired host/device clock sample after PREFILL and before the
+         * first observed DECODE command. No device command or wait is added. */
+        metal_manifest_clock_calibrate();
+        _manifest_decode_clock_calibrated = 1;
+    }
+    return active;
+}
+
+static void metal_manifest_record_stage(
+        uint32_t kind, uint32_t first, uint32_t count,
+        uint64_t begin_ns, uint64_t end_ns, uint64_t value) {
+    if (begin_ns == 0u && end_ns == 0u && value == 0u) return;
+    if (!_manifest_clock_recorded && metal_manifest_stage_active()) {
+        salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+            _manifest_clock_valid ? 1u : 0u, 1u, UINT32_MAX,
+            SALT_MANIFEST_STAGE_METAL_CLOCK_CALIBRATION,
+            _manifest_clock_valid ? 0 : -1,
+            _manifest_clock_host_before, _manifest_clock_host_after,
+            _manifest_clock_gpu, _manifest_clock_uncertainty);
+        salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+            _manifest_clock_valid ? 1u : 0u, 1u, UINT32_MAX,
+            SALT_MANIFEST_STAGE_METAL_HOST_CLOCK_CALIBRATION,
+            _manifest_clock_valid ? 0 : -1,
+            _manifest_clock_host_before, _manifest_clock_host_after,
+            _manifest_clock_cpu, _manifest_clock_uncertainty);
+        _manifest_clock_recorded = 1;
+    }
+    salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+        first, count, UINT32_MAX, kind, 0,
+        begin_ns, end_ns, 0u, value);
+}
+
+static int metal_manifest_gpu_host_ns(double timestamp,
+        uint64_t *raw_ns_out, uint64_t *host_ns_out) {
+    double scaled;
+    int64_t offset, aligned;
+    uint64_t raw;
+    if (!_manifest_clock_valid || !raw_ns_out || !host_ns_out ||
+        !isfinite(timestamp) || timestamp <= 0.0)
+        return 0;
+    scaled = timestamp * 1e9;
+    if (scaled <= 0.0 || scaled > (double)UINT64_MAX) return 0;
+    raw = (uint64_t)(scaled + 0.5);
+    offset = (int64_t)(_manifest_clock_host_before / 2u +
+        _manifest_clock_host_after / 2u) - (int64_t)_manifest_clock_gpu;
+    aligned = (int64_t)raw + offset;
+    if (aligned <= 0) return 0;
+    *raw_ns_out = raw;
+    *host_ns_out = (uint64_t)aligned;
+    return 1;
+}
+
+static int metal_manifest_cpu_host_ns(double timestamp,
+        uint64_t *raw_ns_out, uint64_t *host_ns_out) {
+    double scaled;
+    int64_t offset, aligned;
+    uint64_t raw;
+    if (!_manifest_clock_valid || !_manifest_clock_cpu ||
+            !raw_ns_out || !host_ns_out ||
+            !isfinite(timestamp) || timestamp <= 0.0)
+        return 0;
+    scaled = timestamp * 1e9;
+    if (scaled <= 0.0 || scaled > (double)UINT64_MAX) return 0;
+    raw = (uint64_t)(scaled + 0.5);
+    offset = (int64_t)(_manifest_clock_host_before / 2u +
+        _manifest_clock_host_after / 2u) - (int64_t)_manifest_clock_cpu;
+    aligned = (int64_t)raw + offset;
+    if (aligned <= 0) return 0;
+    *raw_ns_out = raw;
+    *host_ns_out = (uint64_t)aligned;
+    return 1;
+}
+
+static void metal_manifest_record_lifecycle(
+        uint32_t queue_kind, uint32_t complete_kind,
+        uint32_t first, uint32_t count, uint64_t submit_begin_ns,
+        uint64_t commit_return_ns, uint64_t wait_return_ns,
+        double gpu_start, double gpu_end) {
+    uint64_t raw_start = 0u, raw_end = 0u;
+    uint64_t host_start = 0u, host_end = 0u;
+    int clock_valid = metal_manifest_gpu_host_ns(
+            gpu_start, &raw_start, &host_start) &&
+        metal_manifest_gpu_host_ns(gpu_end, &raw_end, &host_end) &&
+        raw_end >= raw_start && host_end >= host_start;
+    int queue_valid = clock_valid && submit_begin_ns &&
+        commit_return_ns >= submit_begin_ns &&
+        submit_begin_ns <= host_start + _manifest_clock_uncertainty &&
+        host_start <= wait_return_ns + _manifest_clock_uncertainty;
+    int complete_valid = clock_valid && wait_return_ns >= commit_return_ns &&
+        host_end <= wait_return_ns + _manifest_clock_uncertainty;
+    if (queue_valid) {
+        salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+            first, count, UINT32_MAX, queue_kind, 0,
+            submit_begin_ns, host_start, raw_start, _manifest_clock_uncertainty);
+    } else {
+        salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+            first, count, UINT32_MAX, queue_kind, -1,
+            submit_begin_ns, submit_begin_ns, raw_start,
+            _manifest_clock_uncertainty);
+    }
+    if (complete_valid) {
+        salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+            first, count, UINT32_MAX, complete_kind, 0,
+            host_end, wait_return_ns, raw_end, _manifest_clock_uncertainty);
+    } else {
+        salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+            first, count, UINT32_MAX, complete_kind, -1,
+            wait_return_ns, wait_return_ns, raw_end, _manifest_clock_uncertainty);
+    }
+}
+
+static void metal_manifest_record_kernel_schedule(
+        uint32_t first, uint32_t count, uint64_t submit_begin_ns,
+        double kernel_start, double kernel_end, double gpu_start) {
+    uint64_t raw_kernel_start = 0u, raw_kernel_end = 0u, raw_gpu_start = 0u;
+    uint64_t host_kernel_start = 0u, host_kernel_end = 0u, host_gpu_start = 0u;
+    int clock_valid = metal_manifest_cpu_host_ns(
+            kernel_start, &raw_kernel_start, &host_kernel_start) &&
+        metal_manifest_cpu_host_ns(
+            kernel_end, &raw_kernel_end, &host_kernel_end) &&
+        metal_manifest_gpu_host_ns(
+            gpu_start, &raw_gpu_start, &host_gpu_start) &&
+        raw_kernel_end >= raw_kernel_start &&
+        host_kernel_end >= host_kernel_start;
+    int submit_valid = clock_valid && submit_begin_ns &&
+        submit_begin_ns <= host_kernel_start + _manifest_clock_uncertainty;
+    int ready_valid = clock_valid &&
+        host_kernel_end <= host_gpu_start + _manifest_clock_uncertainty;
+    salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+        first, count, UINT32_MAX,
+        SALT_MANIFEST_STAGE_METAL_MOE_SUBMIT_TO_KERNEL,
+        submit_valid ? 0 : -1,
+        submit_begin_ns,
+        submit_valid ? host_kernel_start : submit_begin_ns,
+        raw_kernel_start, _manifest_clock_uncertainty);
+    salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+        first, count, UINT32_MAX,
+        SALT_MANIFEST_STAGE_METAL_MOE_KERNEL_SCHEDULE,
+        clock_valid ? 0 : -1,
+        clock_valid ? host_kernel_start : submit_begin_ns,
+        clock_valid ? host_kernel_end : submit_begin_ns,
+        raw_kernel_end, _manifest_clock_uncertainty);
+    salt_manifest_record(SALT_MANIFEST_EVENT_STAGE, 0u, 0u,
+        first, count, UINT32_MAX,
+        SALT_MANIFEST_STAGE_METAL_MOE_KERNEL_TO_GPU,
+        ready_valid ? 0 : -1,
+        ready_valid ? host_kernel_end : submit_begin_ns,
+        ready_valid ? host_gpu_start : submit_begin_ns,
+        raw_gpu_start, _manifest_clock_uncertainty);
+}
 
 static void metal_release(id object) {
     if (object) [object release];
@@ -77,10 +247,6 @@ static id<MTLDevice> _dev;
 static id<MTLLibrary> _offline_library;
 static id<MTLComputePipelineState> _pso;
 static id<MTLCommandQueue> _queue;
-static int _selected_residency_enabled;
-static id<MTLResidencySet> _selected_residency_set;
-static uint32_t _selected_residency_count;
-static uint32_t _selected_residency_commits;
 /* cached weight buffers (never change between tokens) */
 static id<MTLBuffer> _bv, _bs, _bb;
 static id<MTLBuffer> _bx, _by;    /* per-token x / y */
@@ -103,6 +269,12 @@ static id<MTLComputePipelineState> _text_rms_multi_pso;
 static id<MTLComputePipelineState> _text_residual_multi_pso;
 static id<MTLComputePipelineState> _text_router_multi_pso;
 static id<MTLComputePipelineState> _text_topk_rows_pso;
+static id<MTLComputePipelineState> _text_rms_ledger_pso;
+static id<MTLComputePipelineState> _text_residual_ledger_pso;
+static id<MTLComputePipelineState> _text_router_ledger_pso;
+static id<MTLComputePipelineState> _text_ffn_norm_ledger_pso;
+static id<MTLComputePipelineState> _text_combine_ledger_pso;
+static id<MTLComputePipelineState> _text_topk_ledger_pso;
 static id<MTLComputePipelineState> _text_softcap_pso;
 static id<MTLComputePipelineState> _text_transform_view_pso;
 static id<MTLComputePipelineState> _text_attention_view_pso;
@@ -153,7 +325,11 @@ static int metal_ops_prepare(void) {
         _text_combine_multi_pso && _text_rms_multi_pso &&
         _text_residual_multi_pso && _text_router_multi_pso &&
         _text_rms_rows_pso && _text_residual_rows_pso &&
-        _text_router_rows_pso && _text_topk_rows_pso && _text_softcap_pso &&
+        _text_router_rows_pso && _text_topk_rows_pso &&
+        _text_rms_ledger_pso && _text_residual_ledger_pso &&
+        _text_router_ledger_pso && _text_ffn_norm_ledger_pso &&
+        _text_combine_ledger_pso && _text_topk_ledger_pso &&
+        _text_softcap_pso &&
         _text_transform_view_pso && _text_attention_view_pso &&
         _text_attention_view_long_pso)
         return 0;
@@ -188,6 +364,12 @@ static int metal_ops_prepare(void) {
             {"text_residual_multirows", &_text_residual_multi_pso},
             {"text_router_input_multirows", &_text_router_multi_pso},
             {"text_topk_rows", &_text_topk_rows_pso},
+            {"text_rmsnorm_ledger_rows", &_text_rms_ledger_pso},
+            {"text_residual_ledger_rows", &_text_residual_ledger_pso},
+            {"text_router_input_ledger_rows", &_text_router_ledger_pso},
+            {"text_ffn_norm_ledger_rows", &_text_ffn_norm_ledger_pso},
+            {"text_parallel_combine_ledger_rows", &_text_combine_ledger_pso},
+            {"text_topk_ledger_rows", &_text_topk_ledger_pso},
             {"text_softcap", &_text_softcap_pso},
             {"attention_transform_view", &_text_transform_view_pso},
             {"attention_exact_view", &_text_attention_view_pso},
@@ -337,6 +519,43 @@ static const char *_kernel_src =
 static int metal_session_buffers_prepare(void);
 static int salt_gpu_free_impl(void);
 
+static void metal_manifest_clock_calibrate(void) {
+    uint64_t best = UINT64_MAX;
+    _manifest_clock_host_before = 0u;
+    _manifest_clock_host_after = 0u;
+    _manifest_clock_cpu = 0u;
+    _manifest_clock_gpu = 0u;
+    _manifest_clock_uncertainty = 0u;
+    _manifest_clock_valid = 0;
+    _manifest_clock_recorded = 0;
+    if (!_dev) return;
+    for (unsigned attempt = 0u; attempt < 8u; attempt++) {
+        uint64_t cpu = 0u, gpu = 0u;
+        uint64_t before = salt_manifest_now_ns();
+        [_dev sampleTimestamps:&cpu gpuTimestamp:&gpu];
+        uint64_t after = salt_manifest_now_ns();
+        if (cpu && gpu && after >= before && after - before < best) {
+            best = after - before;
+            _manifest_clock_host_before = before;
+            _manifest_clock_host_after = after;
+            _manifest_clock_cpu = cpu;
+            _manifest_clock_gpu = gpu;
+        }
+    }
+    if (_manifest_clock_cpu && _manifest_clock_gpu &&
+            _manifest_clock_host_after >= _manifest_clock_host_before) {
+        struct timespec resolution;
+        _manifest_clock_uncertainty =
+            (_manifest_clock_host_after - _manifest_clock_host_before + 1u) / 2u;
+        if (clock_getres(CLOCK_MONOTONIC, &resolution) == 0 &&
+                (resolution.tv_sec > 0 || resolution.tv_nsec > 0))
+            _manifest_clock_uncertainty +=
+                (uint64_t)resolution.tv_sec * UINT64_C(1000000000) +
+                (uint64_t)resolution.tv_nsec;
+        _manifest_clock_valid = 1;
+    }
+}
+
 int salt_gpu_startup_requirements(
     SaltGpuStartupRequirements *requirements, size_t requirements_size) {
     if (!requirements || requirements_size != sizeof *requirements) return -1;
@@ -413,6 +632,8 @@ int salt_gpu_init(void) {
             (void)salt_gpu_free_impl();
             return -1;
         }
+        metal_manifest_clock_calibrate();
+        _manifest_decode_clock_calibrated = 0;
         fprintf(stderr, "gpu: Metal ready (%s)\n",
                 [[_dev name] UTF8String]);
     }
@@ -2411,11 +2632,17 @@ int salt_gpu_q4_batch(const uint32_t *const *vals,
     unsigned long long detail_id = 0;
     unsigned long long detail_view_bytes = 0;
     int detail_resource_kind = -1;
+    int monitor = 0;
+    uint64_t monitor_start = 0, monitor_submit_begin = 0;
+    uint64_t monitor_committed = 0;
+    uint64_t monitor_waited = 0, monitor_finished = 0;
     if (getenv("SALT_GPU_DIAG"))
         fprintf(stderr, "[gpu-dbg] batch entry njobs=%d C=%d Rj0=%d\n",
                 njobs, C, Rj ? Rj[0] : -1);
     if (!_dev || !vals || !scales || !xs || !ys || !ids || !Rj ||
         njobs < 1 || njobs > BATCH_MAXSLOT || C < 1) return -1;
+    monitor = metal_manifest_stage_active();
+    if (monitor) monitor_start = salt_manifest_now_ns();
     if (detail) {
         detail_id = ++detail_sequence;
         clock_gettime(CLOCK_MONOTONIC, &detail_start);
@@ -2731,7 +2958,11 @@ int salt_gpu_q4_batch(const uint32_t *const *vals,
         [enc endEncoding];
         struct timespec _ta, _tb;
         clock_gettime(CLOCK_MONOTONIC, &_ta);
+        if (monitor)
+            monitor_submit_begin = (uint64_t)_ta.tv_sec * UINT64_C(1000000000) +
+                (uint64_t)_ta.tv_nsec;
         [cb commit];
+        if (monitor) monitor_committed = salt_manifest_now_ns();
         if (detail) clock_gettime(CLOCK_MONOTONIC, &detail_commit);
         switch (resource->kind) {
         case SALT_GPU_RESOURCE_ARENA:
@@ -2759,6 +2990,7 @@ int salt_gpu_q4_batch(const uint32_t *const *vals,
             _pend_bi = bi;
         } else {
         [cb waitUntilCompleted];
+        if (monitor) monitor_waited = salt_manifest_now_ns();
         if (metal_command_succeeded(cb) != 0) return -1;
         if (detail) clock_gettime(CLOCK_MONOTONIC, &detail_wait);
         if (use_tiled && getenv("SALT_GPU_DIAG")) {
@@ -2789,6 +3021,30 @@ int salt_gpu_q4_batch(const uint32_t *const *vals,
                        (size_t)Rj[j] * sizeof(float));
                 ypref2 += (size_t)Rj[j];
             }
+        }
+        if (monitor) {
+            double gpu_start = [cb GPUStartTime];
+            double gpu_end = [cb GPUEndTime];
+            uint64_t gpu_ns = gpu_end >= gpu_start && gpu_start > 0.0
+                ? (uint64_t)((gpu_end - gpu_start) * 1e9 + 0.5) : 0u;
+            uint64_t shape = ((uint64_t)(uint32_t)resource->kind << 32) |
+                (uint32_t)C;
+            monitor_finished = salt_manifest_now_ns();
+            metal_manifest_record_stage(SALT_MANIFEST_STAGE_METAL_Q4_TOTAL,
+                (uint32_t)njobs, Rtot, monitor_start, monitor_finished, shape);
+            metal_manifest_record_stage(SALT_MANIFEST_STAGE_METAL_Q4_WAIT,
+                (uint32_t)njobs, Rtot,
+                monitor_committed, monitor_waited, gpu_ns);
+            metal_manifest_record_stage(SALT_MANIFEST_STAGE_METAL_Q4_GPU,
+                (uint32_t)njobs, Rtot, 0u, 0u, gpu_ns);
+            metal_manifest_record_stage(SALT_MANIFEST_STAGE_METAL_Q4_COMMIT,
+                (uint32_t)njobs, Rtot,
+                monitor_submit_begin, monitor_committed, 0u);
+            metal_manifest_record_lifecycle(
+                SALT_MANIFEST_STAGE_METAL_Q4_QUEUE,
+                SALT_MANIFEST_STAGE_METAL_Q4_COMPLETE,
+                (uint32_t)njobs, Rtot, monitor_submit_begin,
+                monitor_committed, monitor_waited, gpu_start, gpu_end);
         }
         if (detail) {
             double admit_sync_ms, view_ms, desc_ms, encode_ms, wait_ms;
@@ -3451,12 +3707,19 @@ int salt_gpu_q4_moe_chain_selected(const SaltGpuMoeExpert *experts, int count,
     struct timespec detail_committed, detail_waited;
     static unsigned long long detail_sequence = 0;
     unsigned long long detail_id = 0;
+    int monitor = 0;
+    int monitor_post_commit_status = -1;
+    uint64_t monitor_start = 0, monitor_prepared = 0, monitor_encoded = 0;
+    uint64_t monitor_committed = 0, monitor_waited = 0;
+    uint64_t monitor_status_begin = 0, monitor_status_end = 0;
     if (!experts || count < 1 || count > 128 || hidden < 1 || routed < 1 ||
         (hidden & 31) != 0 || (routed & 31) != 0 || !inputs || !outputs ||
         !gate_scratch || !up_scratch || !_selected_cache_resources ||
         !_bselected_pso || !_wave_selected_args ||
         batch_pipeline_prepare() != 0 || metal_ops_prepare() != 0)
         return -1;
+    monitor = metal_manifest_stage_active();
+    if (monitor) monitor_start = salt_manifest_now_ns();
     if (detail) {
         detail_id = ++detail_sequence;
         clock_gettime(CLOCK_MONOTONIC, &detail_start);
@@ -3588,6 +3851,7 @@ int salt_gpu_q4_moe_chain_selected(const SaltGpuMoeExpert *experts, int count,
             };
             row_prefix += (uint32_t)entry->group;
         }
+        if (monitor) monitor_prepared = salt_manifest_now_ns();
         if (detail) clock_gettime(CLOCK_MONOTONIC, &detail_prepared);
         {
             id<MTLCommandBuffer> cb = [_bqueue2 commandBuffer];
@@ -3623,12 +3887,68 @@ int salt_gpu_q4_moe_chain_selected(const SaltGpuMoeExpert *experts, int count,
                 goto done;
             }
             [enc endEncoding];
+            if (monitor) monitor_encoded = salt_manifest_now_ns();
             if (detail) clock_gettime(CLOCK_MONOTONIC, &detail_encoded);
             [cb commit];
+            if (monitor) monitor_committed = salt_manifest_now_ns();
+            if (monitor) {
+                monitor_status_begin = salt_manifest_now_ns();
+                monitor_post_commit_status = (int)[cb status];
+                monitor_status_end = salt_manifest_now_ns();
+            }
             if (detail) clock_gettime(CLOCK_MONOTONIC, &detail_committed);
             [cb waitUntilCompleted];
+            if (monitor) monitor_waited = salt_manifest_now_ns();
             if (detail) clock_gettime(CLOCK_MONOTONIC, &detail_waited);
             if (metal_command_succeeded(cb) != 0) goto done;
+            if (monitor) {
+                double gpu_start = [cb GPUStartTime];
+                double gpu_end = [cb GPUEndTime];
+                double kernel_start = [cb kernelStartTime];
+                double kernel_end = [cb kernelEndTime];
+                uint64_t gpu_ns = gpu_end >= gpu_start && gpu_start > 0.0
+                    ? (uint64_t)((gpu_end - gpu_start) * 1e9 + 0.5) : 0u;
+                uint32_t logical_first = (uint32_t)experts[0].logical_resource_id;
+                metal_manifest_record_stage(SALT_MANIFEST_STAGE_METAL_MOE_PREPARE,
+                    logical_first, (uint32_t)count,
+                    monitor_start, monitor_prepared, 0u);
+                metal_manifest_record_stage(SALT_MANIFEST_STAGE_METAL_MOE_ENCODE,
+                    logical_first, (uint32_t)count,
+                    monitor_prepared, monitor_encoded, 0u);
+                metal_manifest_record_stage(SALT_MANIFEST_STAGE_METAL_MOE_COMMIT,
+                    logical_first, (uint32_t)count,
+                    monitor_encoded, monitor_committed, 0u);
+                metal_manifest_record_stage(SALT_MANIFEST_STAGE_METAL_MOE_WAIT,
+                    logical_first, (uint32_t)count,
+                    monitor_committed, monitor_waited, gpu_ns);
+                metal_manifest_record_stage(SALT_MANIFEST_STAGE_METAL_MOE_GPU,
+                    logical_first, (uint32_t)count, 0u, 0u, gpu_ns);
+                metal_manifest_record_stage(
+                    SALT_MANIFEST_STAGE_METAL_MOE_POST_COMMIT_STATUS,
+                    logical_first, (uint32_t)count,
+                    monitor_committed, monitor_committed,
+                    (uint64_t)(uint32_t)monitor_post_commit_status);
+                metal_manifest_record_stage(
+                    SALT_MANIFEST_STAGE_METAL_MOE_STATUS_READ,
+                    logical_first, (uint32_t)count,
+                    monitor_status_begin, monitor_status_end,
+                    (uint64_t)(uint32_t)monitor_post_commit_status);
+                if (_selected_residency_enabled)
+                    metal_manifest_record_stage(
+                        SALT_MANIFEST_STAGE_METAL_MOE_RESIDENCY_SET,
+                        logical_first, (uint32_t)count,
+                        monitor_start, monitor_start,
+                        ((uint64_t)_selected_residency_commits << 32) |
+                            _selected_residency_count);
+                metal_manifest_record_lifecycle(
+                    SALT_MANIFEST_STAGE_METAL_MOE_QUEUE,
+                    SALT_MANIFEST_STAGE_METAL_MOE_COMPLETE,
+                    logical_first, (uint32_t)count, monitor_encoded,
+                    monitor_committed, monitor_waited, gpu_start, gpu_end);
+                metal_manifest_record_kernel_schedule(
+                    logical_first, (uint32_t)count, monitor_encoded,
+                    kernel_start, kernel_end, gpu_start);
+            }
             if (detail) {
                 double gpu_start = [cb GPUStartTime];
                 double gpu_end = [cb GPUEndTime];
@@ -3789,6 +4109,12 @@ static int salt_gpu_free_impl(void) {
     metal_release(_text_residual_multi_pso); _text_residual_multi_pso = nil;
     metal_release(_text_router_multi_pso); _text_router_multi_pso = nil;
     metal_release(_text_topk_rows_pso); _text_topk_rows_pso = nil;
+    metal_release(_text_rms_ledger_pso); _text_rms_ledger_pso = nil;
+    metal_release(_text_residual_ledger_pso); _text_residual_ledger_pso = nil;
+    metal_release(_text_router_ledger_pso); _text_router_ledger_pso = nil;
+    metal_release(_text_ffn_norm_ledger_pso); _text_ffn_norm_ledger_pso = nil;
+    metal_release(_text_combine_ledger_pso); _text_combine_ledger_pso = nil;
+    metal_release(_text_topk_ledger_pso); _text_topk_ledger_pso = nil;
     metal_release(_text_softcap_pso); _text_softcap_pso = nil;
     metal_release(_text_transform_view_pso); _text_transform_view_pso = nil;
     metal_release(_text_attention_view_pso); _text_attention_view_pso = nil;
@@ -4420,6 +4746,10 @@ typedef struct MetalTextProgramState {
     void *model_gpu_context;
     void *model_gpu_state;
     size_t model_gpu_state_bytes;
+    SaltTensorOrderedReductionPlan ordered_reduction;
+    SaltTensorOrderedReductionPlan combine_ordered_reduction;
+    SaltTensorOrderedReductionPlan topk_ordered_reduction;
+    uint32_t attention_parallel_min_rows;
     uint32_t layer_count;
     uint32_t ready;
 } MetalTextProgramState;
@@ -4446,6 +4776,8 @@ typedef struct MetalTextProgramCommand {
     uint32_t highest_completion;
     uint32_t encoded_cells;
     uint32_t active_layer;
+    uint32_t ffn_norm_ledger_layer;
+    uint32_t ffn_norm_wave_layer;
     uint32_t request_count;
     uint32_t expert_chain_mask;
     uint32_t phase;
@@ -4638,6 +4970,9 @@ static int metal_text_prepare(
         void *backend_state, size_t backend_state_bytes,
         void *command, size_t command_bytes) {
     MetalTextProgramState *state = (MetalTextProgramState *)backend_state;
+    SaltTensorOrderedReductionDesc reduction_descriptor;
+    const char *reduction_realization;
+    const char *attention_parallel_min_rows;
     size_t meta_cursor = 0, required_meta_floats = 0;
     size_t required_task_jobs = 0;
     id<MTLBuffer> resized_meta = nil;
@@ -4706,6 +5041,82 @@ static int metal_text_prepare(
     }
     memset(state, 0, sizeof *state);
     memset(command, 0, sizeof(MetalTextProgramCommand));
+    attention_parallel_min_rows = getenv(
+        "SALT_METAL_ATTENTION_PARALLEL_MIN_ROWS");
+    if (attention_parallel_min_rows && *attention_parallel_min_rows) {
+        char *end = NULL;
+        unsigned long value = strtoul(attention_parallel_min_rows, &end, 10);
+        if (!end || end == attention_parallel_min_rows || *end != '\0' ||
+            value == 0ul || value > program->maximum_context)
+            return -1;
+        state->attention_parallel_min_rows = (uint32_t)value;
+    }
+    memset(&reduction_descriptor, 0, sizeof reduction_descriptor);
+    reduction_realization = getenv("SALT_ORDERED_REDUCTION_REALIZATION");
+    reduction_descriptor.realization =
+        SALT_TENSOR_ORDERED_REDUCTION_LEDGER;
+    if (reduction_realization && *reduction_realization) {
+        if (strcmp(reduction_realization, "reference") == 0 ||
+            strcmp(reduction_realization, "0") == 0) {
+            reduction_descriptor.realization =
+                SALT_TENSOR_ORDERED_REDUCTION_REFERENCE;
+        } else if (strcmp(reduction_realization, "ledger") != 0 &&
+                   strcmp(reduction_realization, "1") != 0) {
+            return -1;
+        }
+    }
+    reduction_descriptor.sequence_count = 1u;
+    reduction_descriptor.term_count = program->hidden;
+    reduction_descriptor.tile_terms = program->hidden;
+    reduction_descriptor.producer_width =
+        program->hidden < 256u ? program->hidden : 256u;
+    reduction_descriptor.term_bytes = sizeof(float);
+    if (salt_tensor_ordered_reduction_compile(&state->ordered_reduction,
+            &reduction_descriptor) != 0 ||
+        (state->ordered_reduction.realization ==
+             SALT_TENSOR_ORDERED_REDUCTION_LEDGER &&
+         (state->ordered_reduction.scratch_bytes >
+              (size_t)[_dev maxThreadgroupMemoryLength] ||
+          state->ordered_reduction.producer_width >
+              (uint32_t)[_text_rms_ledger_pso maxTotalThreadsPerThreadgroup] ||
+          state->ordered_reduction.producer_width >
+              (uint32_t)[_text_residual_ledger_pso
+                  maxTotalThreadsPerThreadgroup] ||
+          state->ordered_reduction.producer_width >
+              (uint32_t)[_text_router_ledger_pso
+                  maxTotalThreadsPerThreadgroup] ||
+          state->ordered_reduction.producer_width >
+              (uint32_t)[_text_ffn_norm_ledger_pso
+                  maxTotalThreadsPerThreadgroup])))
+        return -1;
+    reduction_descriptor.sequence_count = 2u;
+    if (salt_tensor_ordered_reduction_compile(
+            &state->combine_ordered_reduction,
+            &reduction_descriptor) != 0 ||
+        (state->combine_ordered_reduction.realization ==
+             SALT_TENSOR_ORDERED_REDUCTION_LEDGER &&
+         (state->combine_ordered_reduction.scratch_bytes >
+              (size_t)[_dev maxThreadgroupMemoryLength] ||
+          state->combine_ordered_reduction.producer_width >
+              (uint32_t)[_text_combine_ledger_pso
+                  maxTotalThreadsPerThreadgroup])))
+        return -1;
+    reduction_descriptor.sequence_count = 1u;
+    reduction_descriptor.term_count = program->layout.maximum_experts;
+    reduction_descriptor.tile_terms = program->layout.maximum_experts;
+    reduction_descriptor.producer_width = program->layout.maximum_experts < 256u
+        ? program->layout.maximum_experts : 256u;
+    if (salt_tensor_ordered_reduction_compile(
+            &state->topk_ordered_reduction,
+            &reduction_descriptor) != 0 ||
+        (state->topk_ordered_reduction.realization ==
+             SALT_TENSOR_ORDERED_REDUCTION_LEDGER &&
+         (state->topk_ordered_reduction.scratch_bytes >
+              (size_t)[_dev maxThreadgroupMemoryLength] ||
+          state->topk_ordered_reduction.producer_width >
+              (uint32_t)[_text_topk_ledger_pso
+                  maxTotalThreadsPerThreadgroup])))
+        return -1;
     if (salt_gpu_shared_buffer_alloc(&state->canonical,
             program->layout.total_bytes) != 0)
         return -1;
@@ -4976,6 +5387,8 @@ static int metal_text_begin_depth(void *backend_state, void *command_state,
     command->authoritative_output_rows = input_count;
     command->maximum_depth = maximum_depth;
     command->active_layer = UINT32_MAX;
+    command->ffn_norm_ledger_layer = UINT32_MAX;
+    command->ffn_norm_wave_layer = UINT32_MAX;
     command->phase = METAL_TEXT_RECORDING_PREFIX;
     {
         const char *profile = getenv("SALT_TARGET_WATERFALL");
@@ -5621,10 +6034,11 @@ static int metal_text_encode_attention_body(
         uint32_t full, n_heads, n_kv_heads, head_dim, window;
         uint32_t source, batch, qstride, kvstride;
         uint32_t private_mode, private_capacity, private_base;
-        uint32_t shared_rows, shared_stride;
+        uint32_t shared_rows, shared_stride, parallel_exp;
         float score_scale;
     } args;
     uint64_t tasks;
+    uint64_t active_rows;
     size_t score_bytes;
     int long_attention;
     if (!kv || metal_text_kv_rows(&kv->keys, compiled->kv_width,
@@ -5652,6 +6066,13 @@ static int metal_text_encode_attention_body(
     args.private_base = kv->keys.private_position_base;
     args.shared_rows = shared_kr;
     args.shared_stride = shared_ks;
+    active_rows = (uint64_t)command->source_position +
+        command->maximum_depth + 1u;
+    if (attention->kind != SALT_ATTN_FULL && attention->window > 0 &&
+        active_rows > (uint32_t)attention->window)
+        active_rows = (uint32_t)attention->window;
+    args.parallel_exp = state->attention_parallel_min_rows != 0u &&
+        active_rows >= state->attention_parallel_min_rows;
     args.score_scale = attention->score_scale;
     tasks = (uint64_t)command->input_count * attention->n_heads;
     score_bytes = (size_t)command->attention_score_rows * sizeof(float);
@@ -5696,8 +6117,12 @@ static int metal_text_encode_attention_body(
                 offset:layout->target_depths atIndex:11];
     [encoder setThreadgroupMemoryLength:score_bytes atIndex:0];
     [encoder setThreadgroupMemoryLength:2u * sizeof(float) atIndex:1];
+    if (!long_attention)
+        [encoder setThreadgroupMemoryLength:args.parallel_exp
+            ? 8u * (NSUInteger)attention->head_dim * sizeof(float)
+            : sizeof(float) atIndex:2];
     [encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)tasks, 1, 1)
-         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+         threadsPerThreadgroup:MTLSizeMake(args.parallel_exp ? 256 : 64, 1, 1)];
     [encoder endEncoding];
     command->stats.backend_physical_kernel_nodes++;
     return 0;
@@ -6127,14 +6552,157 @@ static int metal_text_encode_rows(
     return 0;
 }
 
+static int metal_text_encode_ordered_rows(
+        MetalTextProgramState *state, MetalTextProgramCommand *command,
+        id<MTLComputePipelineState> reference_pipeline,
+        id<MTLComputePipelineState> ledger_pipeline,
+        const MetalTextTensorRef *weight,
+        size_t x_offset, size_t y_offset, size_t z_offset,
+        uint32_t rows, uint32_t width, uint32_t aux,
+        float eps, float scalar) {
+    id<MTLComputeCommandEncoder> encoder;
+    struct {
+        uint64_t x, y, z;
+        uint32_t rows, width, aux;
+        float eps, scalar;
+    } args;
+    const SaltTensorOrderedReductionPlan *reduction;
+    if (!state || !command || !command->command || !reference_pipeline ||
+        !ledger_pipeline || rows == 0u || width == 0u ||
+        x_offset % sizeof(float) != 0 || y_offset % sizeof(float) != 0 ||
+        (z_offset != SIZE_MAX && z_offset % sizeof(float) != 0) ||
+        (weight &&
+         (weight->encoding != SALT_TENSOR_ENCODING_F32 &&
+          weight->encoding != SALT_TENSOR_ENCODING_BF16)) ||
+        (weight && !weight->value))
+        return -1;
+    reduction = &state->ordered_reduction;
+    if (reduction->realization != SALT_TENSOR_ORDERED_REDUCTION_LEDGER ||
+        (reference_pipeline == _text_residual_rows_pso && aux == 0u))
+        return metal_text_encode_rows(state, command, reference_pipeline,
+            weight, x_offset, y_offset, z_offset, rows, width, aux,
+            eps, scalar);
+    args.x = x_offset / sizeof(float);
+    args.y = y_offset / sizeof(float);
+    args.z = z_offset == SIZE_MAX ? 0u : z_offset / sizeof(float);
+    args.rows = rows;
+    args.width = width;
+    args.aux = weight ? weight->encoding : 0u;
+    args.eps = eps;
+    args.scalar = scalar;
+    encoder = [command->command computeCommandEncoder];
+    if (!encoder) return -1;
+    [encoder setComputePipelineState:ledger_pipeline];
+    [encoder setBuffer:(id<MTLBuffer>)state->canonical.backend
+                offset:0 atIndex:0];
+    [encoder setBuffer:weight ? weight->value :
+                (id<MTLBuffer>)state->canonical.backend
+                offset:weight ? weight->value_offset : 0 atIndex:1];
+    [encoder setBuffer:_op_status offset:0 atIndex:2];
+    [encoder setBytes:&args length:sizeof args atIndex:3];
+    [encoder setThreadgroupMemoryLength:reduction->scratch_bytes atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(reduction->producer_width, 1, 1)];
+    [encoder endEncoding];
+    command->stats.backend_physical_kernel_nodes++;
+    return 0;
+}
+
+static int metal_text_encode_ffn_norm_ledger(
+        MetalTextProgramState *state, MetalTextProgramCommand *command,
+        const MetalTextLayerRefs *refs) {
+    const SaltTextCanonicalLayout *layout;
+    const SaltTensorOrderedReductionPlan *reduction;
+    id<MTLComputeCommandEncoder> encoder;
+    struct {
+        uint64_t x, dense, routed, router;
+        uint32_t rows, width, dense_encoding, routed_encoding;
+        float eps, root;
+    } args;
+    if (!state || !command || !command->command || !refs ||
+        !refs->pre_ffn_norm_1.value || !refs->pre_ffn_norm_2.value ||
+        refs->router_scale.encoding != SALT_TENSOR_ENCODING_F32 ||
+        !refs->router_scale.value)
+        return -1;
+    reduction = &state->ordered_reduction;
+    if (reduction->realization != SALT_TENSOR_ORDERED_REDUCTION_LEDGER)
+        return -1;
+    layout = &state->program->layout;
+    args.x = layout->state_b / sizeof(float);
+    args.dense = layout->normalized / sizeof(float);
+    args.routed = layout->combine_a / sizeof(float);
+    args.router = layout->router_input / sizeof(float);
+    args.rows = command->input_count;
+    args.width = state->program->hidden;
+    args.dense_encoding = refs->pre_ffn_norm_1.encoding;
+    args.routed_encoding = refs->pre_ffn_norm_2.encoding;
+    args.eps = state->program->descriptor->norm_epsilon;
+    args.root = 1.0f / salt_sqrtf((float)state->program->hidden);
+    encoder = [command->command computeCommandEncoder];
+    if (!encoder) return -1;
+    [encoder setComputePipelineState:_text_ffn_norm_ledger_pso];
+    [encoder setBuffer:(id<MTLBuffer>)state->canonical.backend
+                offset:0 atIndex:0];
+    [encoder setBuffer:refs->pre_ffn_norm_1.value
+                offset:refs->pre_ffn_norm_1.value_offset atIndex:1];
+    [encoder setBuffer:refs->pre_ffn_norm_2.value
+                offset:refs->pre_ffn_norm_2.value_offset atIndex:2];
+    [encoder setBuffer:refs->router_scale.value
+                offset:refs->router_scale.value_offset atIndex:3];
+    [encoder setBuffer:_op_status offset:0 atIndex:4];
+    [encoder setBytes:&args length:sizeof args atIndex:5];
+    [encoder setThreadgroupMemoryLength:reduction->scratch_bytes atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(command->input_count, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(reduction->producer_width, 1, 1)];
+    [encoder endEncoding];
+    command->stats.backend_physical_kernel_nodes++;
+    return 0;
+}
+
 static int metal_text_encode_topk_rows(
         MetalTextProgramState *state, MetalTextProgramCommand *command,
         const MetalTextTensorRef *scales, size_t logits_offset,
         size_t selected_offset, size_t weights_offset,
         uint32_t rows, uint32_t experts, uint32_t topk) {
-    return metal_text_encode_rows(state, command, _text_topk_rows_pso,
-        scales, logits_offset, selected_offset, weights_offset,
-        rows, experts, topk, 0.0f, 0.0f);
+    const SaltTensorOrderedReductionPlan *reduction;
+    id<MTLComputeCommandEncoder> encoder;
+    struct {
+        uint64_t x, y, z;
+        uint32_t rows, width, aux;
+        float eps, scalar;
+    } args;
+    if (!state || !command || !scales) return -1;
+    reduction = &state->topk_ordered_reduction;
+    if (reduction->realization != SALT_TENSOR_ORDERED_REDUCTION_LEDGER)
+        return metal_text_encode_rows(state, command, _text_topk_rows_pso,
+            scales, logits_offset, selected_offset, weights_offset,
+            rows, experts, topk, 0.0f, 0.0f);
+    if (!command->command || !scales->value || rows == 0u || experts == 0u ||
+        topk == 0u || topk > experts || logits_offset % sizeof(float) != 0 ||
+        selected_offset % sizeof(int32_t) != 0 ||
+        weights_offset % sizeof(float) != 0)
+        return -1;
+    memset(&args, 0, sizeof args);
+    args.x = logits_offset / sizeof(float);
+    args.y = selected_offset / sizeof(int32_t);
+    args.z = weights_offset / sizeof(float);
+    args.rows = rows;
+    args.width = experts;
+    args.aux = topk;
+    encoder = [command->command computeCommandEncoder];
+    if (!encoder) return -1;
+    [encoder setComputePipelineState:_text_topk_ledger_pso];
+    [encoder setBuffer:(id<MTLBuffer>)state->canonical.backend
+                offset:0 atIndex:0];
+    [encoder setBuffer:scales->value offset:scales->value_offset atIndex:1];
+    [encoder setBuffer:_op_status offset:0 atIndex:2];
+    [encoder setBytes:&args length:sizeof args atIndex:3];
+    [encoder setThreadgroupMemoryLength:reduction->scratch_bytes atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(reduction->producer_width, 1, 1)];
+    [encoder endEncoding];
+    command->stats.backend_physical_kernel_nodes++;
+    return 0;
 }
 
 static int metal_text_encode_softcap(
@@ -6220,9 +6788,11 @@ static int metal_text_encode_combine(
     args.scalar = scalar;
     encoder = [command->command computeCommandEncoder];
     if (!encoder) return -1;
+    int ledger = state->combine_ordered_reduction.realization ==
+        SALT_TENSOR_ORDERED_REDUCTION_LEDGER;
     int parallel_b1 = command->authoritative && command->input_count == 1u;
-    [encoder setComputePipelineState:parallel_b1 ? _text_combine_pso
-                                                : _text_combine_multi_pso];
+    [encoder setComputePipelineState:ledger ? _text_combine_ledger_pso :
+        (parallel_b1 ? _text_combine_pso : _text_combine_multi_pso)];
     [encoder setBuffer:(id<MTLBuffer>)state->canonical.backend
                 offset:0 atIndex:0];
     [encoder setBuffer:refs->post_ffn_norm_1.value
@@ -6233,7 +6803,13 @@ static int metal_text_encode_combine(
                 offset:refs->post_ffn_norm.value_offset atIndex:3];
     [encoder setBuffer:_op_status offset:0 atIndex:4];
     [encoder setBytes:&args length:sizeof args atIndex:5];
-    if (parallel_b1) {
+    if (ledger) {
+        [encoder setThreadgroupMemoryLength:
+            state->combine_ordered_reduction.scratch_bytes atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(command->input_count, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(
+                 state->combine_ordered_reduction.producer_width, 1, 1)];
+    } else if (parallel_b1) {
         NSUInteger threads = MIN((NSUInteger)128,
                                  _text_combine_pso.maxTotalThreadsPerThreadgroup);
         [encoder dispatchThreadgroups:MTLSizeMake(command->input_count, 1, 1)
@@ -6339,7 +6915,8 @@ static int metal_text_encode_cell(
         rc = metal_text_encode_embedding(state, command);
         break;
     case SALT_TEXT_CELL_PRE_ATTENTION_NORM:
-        rc = metal_text_encode_rows(state, command, _text_rms_rows_pso,
+        rc = metal_text_encode_ordered_rows(state, command,
+            _text_rms_rows_pso, _text_rms_ledger_pso,
             &refs->pre_attention_norm, layout->state_a, layout->normalized,
             SIZE_MAX, input_count, program->hidden, 1u,
             program->descriptor->norm_epsilon, 1.0f);
@@ -6373,7 +6950,8 @@ static int metal_text_encode_cell(
             layout->attention_output, layout->branch, input_count);
         break;
     case SALT_TEXT_CELL_ATTENTION_COMBINE:
-        rc = metal_text_encode_rows(state, command, _text_residual_rows_pso,
+        rc = metal_text_encode_ordered_rows(state, command,
+            _text_residual_rows_pso, _text_residual_ledger_pso,
             plan->residual_postnorm ? &refs->post_attention_norm : NULL,
             layout->state_a, layout->branch,
             layout->state_b, input_count, program->hidden,
@@ -6381,15 +6959,27 @@ static int metal_text_encode_cell(
             program->descriptor->norm_epsilon, 1.0f);
         break;
     case SALT_TEXT_CELL_DENSE_NORM:
-        rc = metal_text_encode_rows(state, command, _text_rms_rows_pso,
-            &refs->pre_ffn_norm_1, layout->state_b, layout->normalized,
-            SIZE_MAX, input_count, program->hidden, 1u,
-            program->descriptor->norm_epsilon, 1.0f);
-        if (rc == 0)
-            rc = metal_text_encode_rows(state, command, _text_rms_rows_pso,
-                &refs->pre_ffn_norm_2, layout->state_b, layout->combine_a,
+        if (command->ffn_norm_wave_layer != UINT32_MAX) return -1;
+        if (!plan->pinned && plan->router_rmsnorm &&
+            state->ordered_reduction.realization ==
+                SALT_TENSOR_ORDERED_REDUCTION_LEDGER) {
+            rc = metal_text_encode_ffn_norm_ledger(state, command, refs);
+            if (rc == 0) command->ffn_norm_ledger_layer = cell->layer;
+        } else {
+            rc = metal_text_encode_ordered_rows(state, command,
+                _text_rms_rows_pso, _text_rms_ledger_pso,
+                &refs->pre_ffn_norm_1, layout->state_b, layout->normalized,
                 SIZE_MAX, input_count, program->hidden, 1u,
                 program->descriptor->norm_epsilon, 1.0f);
+            if (rc == 0)
+                rc = metal_text_encode_ordered_rows(state, command,
+                    _text_rms_rows_pso, _text_rms_ledger_pso,
+                    &refs->pre_ffn_norm_2, layout->state_b,
+                    layout->combine_a, SIZE_MAX, input_count,
+                    program->hidden, 1u,
+                    program->descriptor->norm_epsilon, 1.0f);
+        }
+        if (rc == 0) command->ffn_norm_wave_layer = cell->layer;
         break;
     case SALT_TEXT_CELL_DENSE_GATE:
         rc = metal_text_encode_projection(state, command, &refs->dense_gate,
@@ -6410,13 +7000,17 @@ static int metal_text_encode_cell(
             layout->dense_chain, layout->dense_output, input_count);
         break;
     case SALT_TEXT_CELL_ROUTER_INPUT:
-        if (!plan->router_rmsnorm) {
-            rc = metal_text_encode_rows(state, command, _text_rms_rows_pso,
+        if (command->ffn_norm_ledger_layer == cell->layer) {
+            rc = 0;
+        } else if (!plan->router_rmsnorm) {
+            rc = metal_text_encode_ordered_rows(state, command,
+                _text_rms_rows_pso, _text_rms_ledger_pso,
                 &refs->pre_ffn_norm_2, layout->state_b,
                 layout->router_input, SIZE_MAX, input_count,
                 program->hidden, 1u, program->descriptor->norm_epsilon, 1.0f);
         } else {
-            rc = metal_text_encode_rows(state, command, _text_router_rows_pso,
+            rc = metal_text_encode_ordered_rows(state, command,
+                _text_router_rows_pso, _text_router_ledger_pso,
                 &refs->router_scale, layout->state_b, layout->router_input,
                 SIZE_MAX, input_count, program->hidden, 0u,
                 program->descriptor->norm_epsilon,
@@ -6428,10 +7022,17 @@ static int metal_text_encode_cell(
             layout->router_input, layout->router_logits, input_count);
         break;
     case SALT_TEXT_CELL_ROUTED_NORM:
-        rc = metal_text_encode_rows(state, command, _text_rms_rows_pso,
-            &refs->pre_ffn_norm_2, layout->state_b, layout->combine_a,
-            SIZE_MAX, input_count, program->hidden, 1u,
-            program->descriptor->norm_epsilon, 1.0f);
+        if (command->ffn_norm_wave_layer == cell->layer) {
+            command->ffn_norm_wave_layer = UINT32_MAX;
+            command->ffn_norm_ledger_layer = UINT32_MAX;
+            rc = 0;
+        } else {
+            rc = metal_text_encode_ordered_rows(state, command,
+                _text_rms_rows_pso, _text_rms_ledger_pso,
+                &refs->pre_ffn_norm_2, layout->state_b, layout->combine_a,
+                SIZE_MAX, input_count, program->hidden, 1u,
+                program->descriptor->norm_epsilon, 1.0f);
+        }
         break;
     case SALT_TEXT_CELL_ROUTER_TOPK:
         if (plan->router_kind == SALT_ROUTER_MODEL) {
@@ -6492,7 +7093,8 @@ static int metal_text_encode_cell(
         break;
     case SALT_TEXT_CELL_FINAL_NORM:
         rc = actual == 0u ? 0 :
-            metal_text_encode_rows(state, command, _text_rms_rows_pso,
+            metal_text_encode_ordered_rows(state, command,
+                _text_rms_rows_pso, _text_rms_ledger_pso,
                 &state->final_norm,
                 layout->state_a + (size_t)output_first * program->hidden *
                     sizeof(float),

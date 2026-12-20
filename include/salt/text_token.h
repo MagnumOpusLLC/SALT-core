@@ -34,6 +34,7 @@ typedef enum SaltTextTokenCellKind {
     SALT_TEXT_TOKEN_HEAD,
     SALT_TEXT_TOKEN_SOFTCAP,
     SALT_TEXT_TOKEN_FINALIZE,
+    SALT_TEXT_TOKEN_MODEL_OP, /* adapter-defined operation in unit */
     SALT_TEXT_TOKEN_CELL_KIND_COUNT
 } SaltTextTokenCellKind;
 

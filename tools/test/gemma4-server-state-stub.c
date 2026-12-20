@@ -73,6 +73,50 @@ int salt_gemma4_text_set_proof_state(SaltGemma4Text *model, int enabled) {
     return 0;
 }
 
+int salt_gemma4_text_state_contract_enable(
+        SaltGemma4Text *model, uint32_t mode) {
+    (void)model;
+    return mode == 0u ? 0 : -1;
+}
+
+int salt_gemma4_text_state_contract_enabled(const SaltGemma4Text *model) {
+    (void)model;
+    return 0;
+}
+
+int salt_gemma4_text_state_contract_begin_request(
+        SaltGemma4Text *model, const int *prompt_ids, int prompt_count) {
+    (void)model;
+    (void)prompt_ids;
+    (void)prompt_count;
+    return -1;
+}
+
+int salt_gemma4_text_state_contract_begin_step(
+        SaltGemma4Text *model, int token, const float *parent_logits) {
+    (void)model;
+    (void)token;
+    (void)parent_logits;
+    return -1;
+}
+
+int salt_gemma4_text_state_contract_finish_step(
+        SaltGemma4Text *model, int token) {
+    (void)model;
+    (void)token;
+    return -1;
+}
+
+int salt_gemma4_text_state_contract_end_request(
+        SaltGemma4Text *model, const uint8_t **bytes,
+        size_t *byte_count, int *valid) {
+    (void)model;
+    if (bytes) *bytes = NULL;
+    if (byte_count) *byte_count = 0u;
+    if (valid) *valid = 0;
+    return -1;
+}
+
 const char *salt_gemma4_text_expert_cache_mode(
         const SaltGemma4Text *model) {
     return model ? "bounded-mmap-zero-copy" : NULL;

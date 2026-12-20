@@ -59,8 +59,12 @@ def build_parser():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--backend", choices=("qwen", "gemma4", "maple"), default="qwen",
+    p.add_argument("--backend", choices=("qwen", "gemma4", "maple", "qwen4"), default="qwen",
                    help="model execution backend (default: qwen)")
+    p.add_argument("--qwen4-bin", default=None,
+                   help="authenticated Qwen4 MLX Q4 model.bin")
+    p.add_argument("--qwen4-runner", default=None,
+                   help="linked model-owned Qwen4 native token executor")
     p.add_argument("--maple-package", default=None)
     p.add_argument("--maple-runner", default=None)
     p.add_argument("--maple-context", type=int, default=None)
@@ -1213,6 +1217,13 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     global ARGS
     ARGS = build_parser().parse_args()
+    if ARGS.backend == "qwen4":
+        from qwen4_backend import serve_from_args
+        try:
+            return serve_from_args(ARGS)
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"[qwen4-serve] setup failed: {exc}", file=sys.stderr, flush=True)
+            return 2
     if ARGS.backend == "maple":
         from maple_backend import serve_from_args
         try:

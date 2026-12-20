@@ -186,6 +186,18 @@ void salt_gemma4_text_free(SaltGemma4Text *model);
 /* Propagate the existing request-scoped strict-proof boundary into physical
  * resource verification. This changes no arithmetic, KV, or commit semantics. */
 int salt_gemma4_text_set_proof_state(SaltGemma4Text *model, int enabled);
+int salt_gemma4_text_state_contract_enable(
+    SaltGemma4Text *model, uint32_t mode);
+int salt_gemma4_text_state_contract_enabled(const SaltGemma4Text *model);
+int salt_gemma4_text_state_contract_begin_request(
+    SaltGemma4Text *model, const int *prompt_ids, int prompt_count);
+int salt_gemma4_text_state_contract_begin_step(
+    SaltGemma4Text *model, int token, const float *parent_logits);
+int salt_gemma4_text_state_contract_finish_step(
+    SaltGemma4Text *model, int token);
+int salt_gemma4_text_state_contract_end_request(
+    SaltGemma4Text *model, const uint8_t **bytes,
+    size_t *byte_count, int *valid);
 
 int salt_gemma4_text_encode(const SaltGemma4Text *model, const char *text,
                             int *tokens, int token_capacity);

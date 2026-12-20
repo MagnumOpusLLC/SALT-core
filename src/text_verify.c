@@ -1,5 +1,6 @@
 #include "salt/text_verify.h"
 #include "salt/head.h"
+#include "salt/manifest.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -2350,6 +2351,9 @@ static int add_backend_stats(SaltTextVerifyBackendStats *total,
     ADD_U32(backend_graph_parameter_patches);
     ADD_U32(backend_physical_kernel_nodes);
     ADD_U32(backend_host_kernel_launch_calls);
+    ADD_U32(backend_route_events);
+    ADD_U32(backend_route_async_copies);
+    ADD_U32(backend_route_main_stream_syncs);
 #undef ADD_U32
 #undef ADD_U64
     return 0;
@@ -3217,9 +3221,25 @@ int salt_text_generate_candidates(
         result->proposal_ns = ended - started;
         return 1;
     }
+    /* A trained draft needs no overlapping token history. It remains
+     * subordinate to the same NFQ verdict and live target transaction. */
+    if (binding->causal_proposal) {
+        if (f != 1u || selected_root != root || x > binding->causal_proposal_max ||
+            binding->causal_proposal(binding->context, root, position, x - 1u,
+                                     result->candidate_token_ids + 1) != 0 ||
+            program->kv_state->position != position ||
+            program->kv_state->transition_generation != parent_generation)
+            return -1;
+        result->candidate_token_ids[0] = root;
+        for (uint32_t i = 1u; i < x; ++i)
+            if ((uint32_t)result->candidate_token_ids[i] >= program->vocabulary)
+                return -1;
+        n = x;
+        result->proposal_source = SALT_TEXT_PROPOSAL_SOURCE_TRAINED_DRAFT;
+    }
     /* Source 1, parent cache route: committed history. One lane only; a
      * greedy target can accept no other root, so extra lanes are waste. */
-    if (f == 1u && (controller->schedule_history_count ||
+    if (n < 2u && f == 1u && (controller->schedule_history_count ||
                     controller->schedule_output_count)) {
         rc = salt_text_history_refill_candidates(
             controller->schedule_history_ids,
@@ -3462,7 +3482,10 @@ static int schedule_normal(SaltTextTokenEpochController *controller,
     controller->schedule_output_ids = q->output_ids;
     controller->schedule_output_count = r->output_count;
     effective_x = 1u;
-    if (b->generation.target && salt_text_target_policy_effective_x(
+    if (b->generation.causal_proposal) {
+        effective_x = b->generation.causal_proposal_max;
+        if (effective_x > remaining) effective_x = remaining;
+    } else if (b->generation.target && salt_text_target_policy_effective_x(
             b->generation.policy, controller->schedule_prior_kv_rows, remaining,
             &effective_x) != 0)
         return -1;
@@ -3898,6 +3921,11 @@ int salt_text_scheduler_bind(SaltTextTokenEpochController *controller,
         b->generation.program->vocabulary > INT_MAX || !b->generation.policy ||
         !b->generation.projection ||
         (b->generation.target && !b->generation.select_proposal) ||
+        (b->generation.causal_proposal &&
+         (!b->generation.target || b->generation.policy->route_count != 1u ||
+          b->generation.causal_proposal_max < 2u ||
+          b->generation.causal_proposal_max > b->generation.policy->target_rows ||
+          (b->dpr && b->dpr->mode != SALT_DPR_OFF))) ||
         !b->generation.is_stop ||
         !b->stats || !b->now_ns || !b->step_known || !b->emit_token || !b->publish)
         return -1;
@@ -4140,6 +4168,9 @@ static int text_execute_authoritative(
         uint32_t output_rows, SaltTextExecuteAllResult *result) {
     SaltTextExecutionView view;
     uint64_t backend_scrubbed = 0, published = 0;
+    uint64_t manifest_begin;
+    uint32_t manifest_execution = 0u;
+    int operation_status;
     if (result) memset(result, 0, sizeof *result);
     if (!program || !program->ready || !program->descriptor ||
         !program->kv_state || !executor || !executor->ops ||
@@ -4168,31 +4199,59 @@ static int text_execute_authoritative(
             result->status = SALT_TEXT_VERIFY_INVALID;
             return -1;
         }
+    manifest_execution = salt_manifest_execution_begin(
+        (input_count > 1u || output_rows == 0u)
+            ? SALT_MANIFEST_PHASE_PREFILL : SALT_MANIFEST_PHASE_DECODE,
+        transition_generation, source_position, input_count, output_rows,
+        executor->plan->execution_class == SALT_TEXT_EXECUTION_CPU_ONLY
+            ? SALT_MANIFEST_BACKEND_CPU : SALT_MANIFEST_BACKEND_GPU);
     memset(&view, 0, sizeof view);
-    if ((output_rows == input_count
-            ? executor->ops->submit_authoritative(
-                executor->context, program, transition_generation,
-                source_position, input_token_ids, input_count)
-            : executor->ops->submit_authoritative_output(
-                executor->context, program, transition_generation,
-                source_position, input_token_ids, input_count,
-                output_rows)) != 0)
+    manifest_begin = salt_manifest_now_ns();
+    operation_status = output_rows == input_count
+        ? executor->ops->submit_authoritative(
+            executor->context, program, transition_generation,
+            source_position, input_token_ids, input_count)
+        : executor->ops->submit_authoritative_output(
+            executor->context, program, transition_generation,
+            source_position, input_token_ids, input_count, output_rows);
+    salt_manifest_record(SALT_MANIFEST_EVENT_SUBMIT, manifest_execution, 0u,
+        0u, input_count, UINT32_MAX, 0u, operation_status,
+        manifest_begin, salt_manifest_now_ns(), transition_generation, 0u);
+    if (operation_status != 0)
         goto fail;
     program->kv_state->transition_generation = transition_generation;
-    if (executor->ops->finish(executor->context, program,
-            &view, &result->backend) != 0 || !view.canonical_base ||
+    manifest_begin = salt_manifest_now_ns();
+    operation_status = executor->ops->finish(
+        executor->context, program, &view, &result->backend);
+    salt_manifest_record(SALT_MANIFEST_EVENT_FINISH, manifest_execution, 0u,
+        0u, input_count, UINT32_MAX, 0u, operation_status,
+        manifest_begin, salt_manifest_now_ns(), transition_generation,
+        result->backend.final_logits_transfer_bytes);
+    if (operation_status != 0 || !view.canonical_base ||
         view.canonical_bytes < program->layout.total_bytes ||
         result->backend.engine_submissions != 1u ||
         result->backend.completion_fences != 1u ||
         result->backend.intermediate_host_publications != 0u)
         goto fail;
-    if (executor->ops->resolve(executor->context, program,
-            transition_generation, source_position, input_count, input_count,
-            &backend_scrubbed) != 0)
+    manifest_begin = salt_manifest_now_ns();
+    operation_status = executor->ops->resolve(
+        executor->context, program, transition_generation, source_position,
+        input_count, input_count, &backend_scrubbed);
+    salt_manifest_record(SALT_MANIFEST_EVENT_RESOLVE, manifest_execution, 0u,
+        0u, input_count, UINT32_MAX, 0u, operation_status,
+        manifest_begin, salt_manifest_now_ns(), transition_generation,
+        backend_scrubbed);
+    if (operation_status != 0)
         goto fail;
     result->backend.tentative_scrub_bytes += backend_scrubbed;
-    if (commit_tentative_prefix(program, &view, source_position,
-            input_count, &published) != 0) {
+    manifest_begin = salt_manifest_now_ns();
+    operation_status = commit_tentative_prefix(
+        program, &view, source_position, input_count, &published);
+    salt_manifest_record(SALT_MANIFEST_EVENT_COMMIT, manifest_execution, 0u,
+        0u, input_count, UINT32_MAX, 0u, operation_status,
+        manifest_begin, salt_manifest_now_ns(), transition_generation,
+        published);
+    if (operation_status != 0) {
         result->status = SALT_TEXT_VERIFY_FATAL;
         goto fail;
     }
@@ -4203,6 +4262,8 @@ static int text_execute_authoritative(
     result->transition_generation = transition_generation;
     result->view = view;
     result->backend.final_kv_publish_bytes = published;
+    salt_manifest_execution_end(manifest_execution, 0,
+        result->result_position, result->committed_count, &result->backend);
     return 0;
 fail:
     program->kv_state->transition_generation = transition_generation;
@@ -4214,6 +4275,8 @@ fail:
     result->backend.tentative_scrub_bytes += backend_scrubbed;
     result->result_position = program->kv_state->position;
     result->transition_generation = transition_generation;
+    salt_manifest_execution_end(manifest_execution, -1,
+        result->result_position, 0u, &result->backend);
     return -1;
 }
 
@@ -4480,11 +4543,29 @@ static int heterogeneous_execute_program(
             cell->completion_epoch <= cell->dependency_epoch)
             return -1;
         if (cell->dependency_epoch > 0) {
+            uint64_t barrier_begin = salt_manifest_now_ns();
             int barrier = context->backend_ops->dependency_barrier(
                 context->backend_state, context->command,
                 cell->dependency_epoch, cell->completion_epoch);
+            uint64_t barrier_end = salt_manifest_now_ns();
+            salt_manifest_record(SALT_MANIFEST_EVENT_BARRIER, 0u, 0u,
+                cursor, 1u, cell->layer, (uint32_t)cell->kind, barrier,
+                barrier_begin, barrier_end, 0u,
+                ((uint64_t)cell->dependency_epoch << 32u) |
+                    cell->completion_epoch);
+            uint64_t resource_begin = 0u;
+            int resource_status = 0;
+            if (barrier == SALT_TEXT_GPU_NEED_RESOURCE) {
+                resource_begin = salt_manifest_now_ns();
+                resource_status = heterogeneous_resume_resource(
+                    context, program, cell);
+                salt_manifest_record(SALT_MANIFEST_EVENT_RESOURCE, 0u, 0u,
+                    cursor, context->expert_resource_count, cell->layer,
+                    (uint32_t)cell->kind, resource_status,
+                    resource_begin, salt_manifest_now_ns(), 0u, 0u);
+            }
             if ((barrier == SALT_TEXT_GPU_NEED_RESOURCE &&
-                 heterogeneous_resume_resource(context, program, cell) != 0) ||
+                 resource_status != 0) ||
                 (barrier != SALT_TEXT_GPU_NEED_RESOURCE &&
                  barrier != SALT_TEXT_GPU_DEPENDENCY_READY))
                 return -1;
@@ -4498,10 +4579,14 @@ static int heterogeneous_execute_program(
             return -1;
         while (remaining > 0) {
             uint32_t encoded = 0;
+            uint64_t extent_begin = salt_manifest_now_ns();
             int status = context->backend_ops->encode_extent(
                 context->backend_state, context->command, program,
                 &context->assignment_plan, cursor, remaining, input_count,
                 &encoded);
+            salt_manifest_record(SALT_MANIFEST_EVENT_EXTENT, 0u, 0u,
+                cursor, remaining, cell->layer, (uint32_t)cell->kind, status,
+                extent_begin, salt_manifest_now_ns(), 0u, encoded);
             if (encoded > remaining ||
                 (status == SALT_TEXT_GPU_DEPENDENCY_READY &&
                  encoded != remaining) ||
@@ -4519,10 +4604,19 @@ static int heterogeneous_execute_program(
                 remaining -= encoded;
             }
             if (status == SALT_TEXT_GPU_NEED_RESOURCE) {
+                uint64_t resource_begin;
+                int resource_status;
                 cell = &program->dispatch.cells[cursor];
-                if (cell->dependency_epoch > epoch ||
-                    heterogeneous_resume_resource(context, program, cell) != 0)
+                if (cell->dependency_epoch > epoch)
                     return -1;
+                resource_begin = salt_manifest_now_ns();
+                resource_status = heterogeneous_resume_resource(
+                    context, program, cell);
+                salt_manifest_record(SALT_MANIFEST_EVENT_RESOURCE, 0u, 0u,
+                    cursor, context->expert_resource_count, cell->layer,
+                    (uint32_t)cell->kind, resource_status,
+                    resource_begin, salt_manifest_now_ns(), 0u, 0u);
+                if (resource_status != 0) return -1;
             }
         }
         context->stats.internal_dependency_barriers +=
@@ -4542,6 +4636,7 @@ static int heterogeneous_submit_mode(void *opaque,
         (SaltTextVerifyHeterogeneousContext *)opaque;
     uint32_t executed_cells = 0;
     uint32_t final_epoch = 0;
+    uint32_t manifest_execution = salt_manifest_current_execution();
     if (!context || !context->ready || context->submitted ||
         context->program != program || !input_token_ids || input_count == 0 ||
         input_count > program->maximum_candidates ||
@@ -4552,6 +4647,15 @@ static int heterogeneous_submit_mode(void *opaque,
          (!authoritative ||
           !context->backend_ops->begin_authoritative_output)))
         return -1;
+    if (manifest_execution == 0u)
+        manifest_execution = salt_manifest_execution_begin(
+            authoritative
+                ? ((input_count > 1u || output_rows == 0u)
+                    ? SALT_MANIFEST_PHASE_PREFILL
+                    : SALT_MANIFEST_PHASE_DECODE)
+                : SALT_MANIFEST_PHASE_TARGET,
+            generation, source_position, input_count, output_rows,
+            SALT_MANIFEST_BACKEND_GPU);
     if ((output_rows != input_count
             ? context->backend_ops->begin_authoritative_output(
                 context->backend_state, context->command, generation,
@@ -4562,8 +4666,11 @@ static int heterogeneous_submit_mode(void *opaque,
                     source_position, input_token_ids, input_count)
                 : context->backend_ops->begin(
                     context->backend_state, context->command, generation,
-                    source_position, input_token_ids, input_count)) != 0)
+                    source_position, input_token_ids, input_count)) != 0) {
+        salt_manifest_execution_end(manifest_execution, -1,
+            source_position, 0u, NULL);
         return -1;
+    }
     memset(&context->stats, 0, sizeof context->stats);
     {
         int execute_status = heterogeneous_execute_program(
@@ -4606,6 +4713,8 @@ fail:
             context->backend_state, context->command, &ignored);
         (void)heterogeneous_release_experts(context);
     }
+    salt_manifest_execution_end(manifest_execution, -1,
+        source_position, 0u, &context->stats);
     return -1;
 }
 
@@ -4641,6 +4750,7 @@ static int heterogeneous_submit_frontier(
         (SaltTextVerifyHeterogeneousContext *)opaque;
     uint32_t executed_cells = 0;
     uint32_t final_epoch = 0;
+    uint32_t manifest_execution = salt_manifest_current_execution();
     if (!context || !context->ready || context->submitted ||
         context->program != program || !frontier || !frontier->nodes ||
         frontier->node_count == 0 ||
@@ -4652,10 +4762,19 @@ static int heterogeneous_submit_frontier(
         salt_text_target_frontier_validate(
             frontier, frontier->node_count) != 0)
         return -1;
+    if (manifest_execution == 0u)
+        manifest_execution = salt_manifest_execution_begin(
+            SALT_MANIFEST_PHASE_TARGET, frontier->generation,
+            source_position, frontier->node_count, frontier->node_count,
+            SALT_MANIFEST_BACKEND_GPU);
     for (uint32_t index = 0; index < frontier->node_count; index++) {
         const SaltTextTargetNode *node = &frontier->nodes[index];
         uint32_t row = node->tentative_state_slot;
-        if (row >= frontier->node_count) return -1;
+        if (row >= frontier->node_count) {
+            salt_manifest_execution_end(manifest_execution, -1,
+                source_position, 0u, NULL);
+            return -1;
+        }
         context->frontier_token_ids[row] = node->token_id;
         context->frontier_depths[row] = node->depth;
         context->frontier_parent_rows[row] =
@@ -4667,8 +4786,11 @@ static int heterogeneous_submit_frontier(
             context->backend_state, context->command,
             frontier->generation, source_position,
             context->frontier_token_ids, context->frontier_parent_rows,
-            context->frontier_depths, frontier->node_count) != 0)
+            context->frontier_depths, frontier->node_count) != 0) {
+        salt_manifest_execution_end(manifest_execution, -1,
+            source_position, 0u, NULL);
         return -1;
+    }
     memset(&context->stats, 0, sizeof context->stats);
     if (heterogeneous_execute_program(context, program, frontier->node_count,
             &executed_cells, &final_epoch) != 0 ||
@@ -4695,6 +4817,8 @@ fail:
             context->backend_state, context->command, &ignored);
         (void)heterogeneous_release_experts(context);
     }
+    salt_manifest_execution_end(manifest_execution, -1,
+        source_position, 0u, &context->stats);
     return -1;
 }
 
@@ -4710,8 +4834,11 @@ static int heterogeneous_finish(void *opaque,
     memset(&backend, 0, sizeof backend);
     if (context->backend_ops->finish(context->backend_state, context->command,
             view, &backend) != 0 || !view->canonical_base ||
-        view->canonical_bytes < program->layout.total_bytes)
+        view->canonical_bytes < program->layout.total_bytes) {
+        salt_manifest_execution_end(salt_manifest_current_execution(), -1,
+            context->submitted_source_position, 0u, &backend);
         return -1;
+    }
     backend.engine_submissions = 1u;
     backend.completion_fences = 1u;
     backend.intermediate_host_publications = 0u;
@@ -4721,6 +4848,9 @@ static int heterogeneous_finish(void *opaque,
     context->stats = backend;
     *stats = backend;
     context->finished = 1;
+    salt_manifest_execution_end(salt_manifest_current_execution(), 0,
+        context->submitted_source_position + context->submitted_candidates,
+        0u, &backend);
     return 0;
 }
 
@@ -4780,6 +4910,9 @@ int salt_text_verify_heterogeneous_executor_init(
         context->assignment_plan.program != context->program ||
         context->assignment_plan.execution_class !=
             SALT_TEXT_EXECUTION_GPU_ONLY)
+        return -1;
+    if (salt_manifest_bind_text_program(
+            context->program, SALT_MANIFEST_BACKEND_GPU) != 0)
         return -1;
     memset(executor, 0, sizeof *executor);
     executor->program = context->program;

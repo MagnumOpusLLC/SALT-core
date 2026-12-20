@@ -7,12 +7,26 @@ VENV=${SALT_SERVER_VENV:-$ROOT/.venv}
 PYTHON=${SALT_SERVER_PYTHON:-$VENV/bin/python3}
 SALT_BIN=${SALT_BIN:-$ROOT/salt}
 
+unset SALT_QWEN4_ASSISTANT
 raw_args=("$@")
 args=()
 preload_kv=""
 preload_kv_set=0
 for ((i = 0; i < ${#raw_args[@]}; i = i + 1)); do
     case "${raw_args[$i]}" in
+        --qwen4-assistant|--qwen4-assistant=*)
+            if [[ -n ${SALT_QWEN4_ASSISTANT+x} ]]; then
+                printf 'Specify --qwen4-assistant only once\n' >&2; exit 2
+            fi
+            if [[ ${raw_args[$i]} == --qwen4-assistant ]]; then
+                i=$((i + 1)); mode=${raw_args[$i]-}
+            else
+                mode=${raw_args[$i]#*=}
+            fi
+            case $mode in
+                off|mtp|dflash) export SALT_QWEN4_ASSISTANT=$mode ;;
+                *) printf 'Expected --qwen4-assistant off|mtp|dflash\n' >&2; exit 2 ;;
+            esac ;;
         --gemma-preload-kv)
             if ((i + 1 >= ${#raw_args[@]})) || ((preload_kv_set)); then
                 printf 'Salt server: --gemma-preload-kv requires one file\n' >&2
@@ -43,6 +57,7 @@ for ((i = 0; i < ${#raw_args[@]}; i = i + 1)); do
 done
 rotation_backend=0
 backend_count=0
+backend=
 has_expert_budget=0
 has_memory_limit=0
 has_server_runner=0
@@ -56,6 +71,7 @@ for ((i = 0; i < ${#args[@]}; i = i + 1)); do
                 exit 2
             fi
             backend_count=$((backend_count + 1))
+            backend=${args[$((i + 1))]}
             if [[ "${args[$((i + 1))]}" == "gemma4-rotation" ]]; then
                 args[$((i + 1))]=gemma4
                 rotation_backend=1
@@ -67,6 +83,7 @@ for ((i = 0; i < ${#args[@]}; i = i + 1)); do
             ;;
         --backend=*)
             backend_count=$((backend_count + 1))
+            backend=${args[$i]#*=}
             if [[ "${args[$i]}" == "--backend=gemma4-rotation" ]]; then
                 args[$i]=--backend=gemma4
                 rotation_backend=1
@@ -100,6 +117,10 @@ done
 if ((backend_count > 1)); then
     printf 'Salt server: specify exactly one --backend\n' >&2
     exit 2
+fi
+
+if [[ -n ${SALT_QWEN4_ASSISTANT+x} && $backend != qwen4 ]]; then
+    printf '%s\n' '--qwen4-assistant requires --backend qwen4' >&2; exit 2
 fi
 
 if ((preload_kv_set)) && ((rotation_backend == 0)); then
