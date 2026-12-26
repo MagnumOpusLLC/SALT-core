@@ -137,6 +137,20 @@ measurements, not repeat averages or a controlled comparison of MTP overhead.
   external RSS cutoff; DGX Spark GB10 CUDA B192, CTX2048, 36 GB full or
   6 GB partial. [Benchmark report](models/qwen4-35b-a3b/PERFORMANCE.md)
 
+### Glimmer INT4 serving results
+
+With eight workers, B512 and DFlash2 X8, the **M4 Pro Metal** ring build
+averaged **239.745 s** for 7,936 inputs and 256 outputs (26.983 ms/input,
+100.315 ms/post-first advance, 34.170 whole tk/s; three runs). Mean HTTP
+time fell 5.12% at this length but rose 1.56% at 155 inputs. The **GB10
+resident CUDA** default took **13.400 s** for 3,840 inputs and 256 outputs
+(1.095 ms/input, 36.014 ms/advance, 305.675 whole tk/s; one run).
+
+These are separate reference workloads, not a hardware speed ratio.
+See [Glimmer performance](models/muse-glimmer-1.5-30b/PERFORMANCE.md) for
+configuration, memory, the public launcher check and saved-prefix timings
+through 1,044,480 restored rows.
+
 ## Build and test
 
 ```bash

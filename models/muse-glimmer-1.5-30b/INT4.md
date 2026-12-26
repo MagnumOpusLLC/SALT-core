@@ -50,6 +50,8 @@ curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: applicatio
   --data-binary @models/muse-glimmer-1.5-30b/qualification.json
 ```
 
+[Serving performance and saved-prefix timings](PERFORMANCE.md) cover the INT4 profiles below.
+
 ## Apple silicon: Metal graph, opt-in PL30
 
 Instead of the CPU build and server above, use the same authenticated
