@@ -1,6 +1,9 @@
 #include "glimmer.h"
 #include "salt/manifest.h"
 #include <stddef.h>
+#ifdef GL_SESSION_V1
+#include <stdio.h>
+#endif
 #ifdef GL_METAL_TREE
 #include "salt/bitmath.h"
 #include <math.h>
@@ -71,11 +74,14 @@ static int prompt_extent(Glimmer *g, uint32_t end) {
     uint32_t begin = g->cursor;
     int origin = g->start;
     int rc = 0;
-    for (int off = 0; off < g->walk_rows; off += MAX_BATCH) {
+    for (int off = 0; off < g->walk_rows; off += g->batch) {
         g->tile = off;
         g->start = origin + off;
         g->batch = g->walk_rows - off;
-        if (g->batch > MAX_BATCH) g->batch = MAX_BATCH;
+        /* No tile may straddle the local write ring. The first tile
+         * of an appended suffix may start partway through a B512 row set. */
+        int room = MAX_BATCH - g->start % MAX_BATCH;
+        if (g->batch > room) g->batch = room;
         g->cursor = begin;
         rc = extent(g, end);
         if (rc) break;
@@ -89,15 +95,11 @@ static int prompt_extent(Glimmer *g, uint32_t end) {
 static int embed(void *ctx, const int *ids, int batch, float *states) {
     Glimmer *g = ctx;
     if (states != g->states || batch < 1 || batch > CONTEXT) return -1;
-#ifdef GL_LONG_CUDA
-    /* The core advances the token pointer by the completed row count.
-     * Only the scratch row is chunk-relative. KV and RoPE stay absolute. */
+    /* Absolute position comes from the token ledger. The hidden planes
+     * always begin at row zero of the new chunk, even after restore. */
     ptrdiff_t origin = ids - GL_PROMPT(g);
-    if (origin < 0 || origin > g->count - batch || origin % CONTEXT) return -1;
+    if (origin < 0 || origin > g->count - batch) return -1;
     g->start = (int)origin;
-#else
-    if (ids != g->prompt || batch != g->count) return -1;
-#endif
     g->cursor = 0;
     g->ids = ids;
     g->walk_rows = g->batch = batch;
@@ -369,6 +371,21 @@ int gl_dflash_window_start(int prompt, int cap) {
     return end >= WINDOW ? end - WINDOW + 1 : 0;
 }
 
+/* Publish only resolved target tokens, never the unverified draft suffix. */
+static int emit_tokens(const Glimmer *g, int begin_row, int end_row) {
+#ifdef GL_SESSION_V1
+    if (g->session.stream) {
+        if (fputs("TOK", stdout) == EOF) return -1;
+        for (int i = begin_row; i < end_row; ++i)
+            if (printf(" %d", g->output[i]) < 0) return -1;
+        if (putchar('\n') == EOF || fflush(stdout)) return -1;
+    }
+#else
+    (void)g; (void)begin_row; (void)end_row;
+#endif
+    return 0;
+}
+
 /* Native HTTP and the offline restored-position sample use the same
  * pending root, proposer, target, correction and visibility transitions. */
 static int generate_tail(Glimmer *g, uint64_t first, int64_t middle) {
@@ -377,6 +394,7 @@ static int generate_tail(Glimmer *g, uint64_t first, int64_t middle) {
     g->decoding = 1;
     int count = 0;
     g->output[count++] = g->selected;
+    if (emit_tokens(g, 0, count)) return -1;
     while (count < g->cap && g->selected != 200001 && g->selected != 200008) {
         if (g->assisted) {
             int rows = g->cap - count;
@@ -387,7 +405,7 @@ static int generate_tail(Glimmer *g, uint64_t first, int64_t middle) {
             if (rows > left) rows = left;
             if (rows > 1) {
                 int used = verify_block(g, rows, g->output + count);
-                if (used < 1) return -1;
+                if (used < 1 || emit_tokens(g, count, count + used)) return -1;
                 count += used;
                 continue;
             }
@@ -399,6 +417,7 @@ static int generate_tail(Glimmer *g, uint64_t first, int64_t middle) {
             r.status != SALT_TEXT_TOKEN_COMMITTED || r.result_position != (uint32_t)g->position)
             return -1;
         g->output[count++] = g->selected;
+        if (emit_tokens(g, count - 1, count)) return -1;
     }
     g->decode_ns = salt_manifest_now_ns() - first;
     g->rotation.traffic[1].disk_bytes = disk_delta(middle, disk_counter());
@@ -409,8 +428,12 @@ int gl_generate(void *context) {
     static const SaltTextPrefillOps prompt_ops = {.embed = embed, .attention = attention,
         .feed_forward = ffn, .finish = final, .publish_position = publish_prompt};
     Glimmer *g = context;
-    /* Independent requests: chronological reads never include any prior turn. */
-    g->position = g->start = g->tile = g->decoding = 0;
+    int origin = 0;
+#ifdef GL_SESSION_V1
+    if (g->session.turns) origin = g->position;
+#endif
+    g->position = g->start = origin;
+    g->tile = g->decoding = 0;
 #ifdef GL_INT4
     g->visited = g->quantized_rows = g->local_rows = g->global_rows = 0;
     g->gpu_vision = g->gpu_draft = 0;
@@ -430,13 +453,26 @@ int gl_generate(void *context) {
     g->device.waves[0] = g->device.waves[1] = 0;
     if (g->assisted) {
         g->draft->stats = (GlDraftStats){0};
-        g->draft->context_end = gl_dflash_window_start(g->count, g->cap);
+        int first = gl_dflash_window_start(g->count, g->cap);
+        if (origin) {
+            /* [first,context_end) already has draft K/V. Only pending tap
+             * rows still inside the next proposal window need carrying.
+             * On Metal, a suffix large enough to reuse the draft K/V plane
+             * as branch scratch has already displaced all old draft rows. */
+            int old = g->draft->context_end;
+            if (old < 0 || old > origin || origin - old >= WINDOW) return -1;
+            if (first < old) first = old;
+            if (first > old && first < origin)
+                memmove(g->draft->features, g->draft->features + (size_t)(first - old)*DF_INPUT,
+                        (size_t)(origin - first)*DF_INPUT*sizeof(float));
+        }
+        g->draft->context_end = first;
     }
     g->prefill.transition_generation = ++g->generation;
     int64_t before = disk_counter();
     uint64_t t = salt_manifest_now_ns();
-    if (salt_text_prefill_execute(&g->prefill, &prompt_ops, g, 0, GL_PROMPT(g),
-                                  g->count, g->logits)) return -1;
+    if (salt_text_prefill_execute(&g->prefill, &prompt_ops, g, origin, GL_PROMPT(g) + origin,
+                                  g->count - origin, g->logits)) return -1;
     uint64_t first = salt_manifest_now_ns();
     g->prefill_ns = first - t;
     int64_t middle = disk_counter();

@@ -516,7 +516,7 @@ static int encode(Glimmer *g, const SaltTextTokenCell &cell, int n, int tile, bo
             (local ? c.local : c.global) += n;
         } else {
             (local ? g->local_rows : g->global_rows) += n;
-            if (!(tile % CONTEXT)) g->visited++;
+            if (!g->tile) g->visited++;
         }
     }
     if (cell.kind == SALT_TEXT_TOKEN_QKV || cell.kind == SALT_TEXT_TOKEN_O_PROJECTION ||
@@ -527,7 +527,10 @@ static int encode(Glimmer *g, const SaltTextTokenCell &cell, int n, int tile, bo
     }
 #endif
     Layer *l = i >= 0 ? &g->layers[i] : nullptr;
-    float *x = g->states + (tile%CONTEXT)*H, *b = g->phase.branches + (tile%CONTEXT)*H;
+    // The tile argument is an absolute KV/RoPE position. Hidden rows
+    // are relative to this invocation's chunk, including at FINAL_NORM.
+    int offset = decode ? 0 : g->tile;
+    float *x = g->states + offset*H, *b = g->phase.branches + offset*H;
     float *keys = g->keys, *values = g->values;
 #if defined(GL_LONG_CUDA) && !defined(GL_BF16_ATTENTION)
     if (l && l->capacity != RING) {
@@ -549,7 +552,7 @@ static int encode(Glimmer *g, const SaltTextTokenCell &cell, int n, int tile, bo
     case SALT_TEXT_TOKEN_LAYER_ATTENTION_PARENT:
 #ifdef GL_RESIDENT
         if (decode) g->cuda.captured_layers[n-1]++;
-        else if (!(tile % CONTEXT)) g->cuda.visits[0]++;
+        else if (!g->tile) g->cuda.visits[0]++;
 #else
         if (tile == 0) GL_CHECK(cudaLaunchHostFunc(s,boundary,&g->cuda.edge[i*g->rotation.target_parts]));
 #endif

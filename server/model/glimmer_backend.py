@@ -1,13 +1,16 @@
-"""Muse Glimmer 1.5: pinned MLX Q4, one independent text or image turn per request."""
+"""Muse Glimmer 1.5: independent turns or an explicit native append session."""
 import base64
 import contextlib
+import hashlib
 import io
 import math
+import re
+import select
+import stat
 import importlib.util
 import json
 import os
 from pathlib import Path
-import select
 import signal
 import subprocess
 import time
@@ -83,8 +86,8 @@ class Framing:
                     tuple(self.tokenizer.token_to_id(k) for k in
                           ('<|image_start|>', '<|patch|>', '<|image_end|>')) != IMAGE_IDS):
                 raise ValueError('Glimmer vision requires Pillow >=9.1 and the pinned tokenizer')
-        # Hugging Face's generation tags annotate assistant history. No such
-        # history is admitted; leave the actual rendering expressions intact.
+        # Remove only Hugging Face generation annotations. Native append
+        # retains the exact generated IDs, not re-tokenized visible answers.
         source = files['chat_template.jinja'].read().decode('utf-8')
         source = source.replace('{%- generation %}', '').replace('{%- endgeneration %}', '')
         self.template = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True).from_string(source)
@@ -168,6 +171,20 @@ class Framing:
         return ''
 
 
+class CheckpointError(Exception):
+    """A completed control frame, not a failed native transport."""
+    def __init__(self, status, message, checkpoint_id=None):
+        super().__init__(message)
+        self.status = status
+        self.details = {'error': message}
+        if checkpoint_id is not None:
+            self.details.update(id=checkpoint_id, published=True, durability='unconfirmed')
+
+
+class AdmissionError(ValueError):
+    """Native refusal before START leaves the previous turn intact."""
+
+
 class Handler(transport.Handler):
     model_id = MODEL
     engine_name = 'Glimmer'
@@ -182,7 +199,119 @@ class Handler(transport.Handler):
         return self.server.framing.prompt(body, max_bytes, max_output)
 
 
-def _int4_activation_rows(meta, prompt, work, *, pl30=False):
+    def do_GET(self):
+        if not self.server.append or self.path == '/v1/models':
+            return super().do_GET()
+        self._session_request(False)
+
+    def do_POST(self):
+        if not self.server.append:
+            return super().do_POST()
+        self._session_request(True)
+
+    def _session_request(self, post):
+        # One trusted loopback owner. Do not accept browser cross-origin
+        # mutations, file paths, or retry keys we cannot honor exactly once.
+        host = self.headers.get('Host', '').split(':', 1)[0].lower()
+        if host not in ('localhost', '127.0.0.1') or 'Origin' in self.headers:
+            return self._send(403, {'error': 'local session only'})
+        if 'Idempotency-Key' in self.headers or 'X-Salt-Session' in self.headers:
+            return self._send(400, {'error': 'one live session; no replay or session selectors'})
+        if not transport.LOCK.acquire(blocking=False):
+            return self._send(429, {'error': 'Glimmer native engine busy'})
+        self.streaming = self.disconnected = False
+        try:
+            if not self.server.available():
+                return self._send(503, {'error': 'native engine unavailable'})
+            if not post:
+                if self.path == '/v1/session':
+                    return self._send(200, self.server.control('STATUS'))
+                if self.path == '/v1/kv-caches':
+                    return self._send(200, self.server.catalog())
+                return self._send(404, {'error': 'not found'})
+            length = int(self.headers.get('Content-Length', '-1'))
+            if (self.headers.get_content_type() != 'application/json' or 'Transfer-Encoding' in self.headers
+                    or len(self.headers.get_all('Content-Length', [])) != 1
+                    or not 0 < length <= self.server.body_limit):
+                raise ValueError('expected bounded JSON body')
+            self.connection.settimeout(15)
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError('expected JSON object')
+            if self.path == '/v1/chat/completions':
+                stream = body.pop('stream', False)
+                if not isinstance(stream, bool):
+                    raise ValueError('stream must be boolean')
+                result = self.server.complete(body, None, False, self._event if stream else None)
+                if not stream:
+                    return self._send(200, result)
+                choice = result['choices'][0]
+                self._event({}, choice['finish_reason'], usage=result['usage'],
+                            x_salt={k: v for k, v in result['x_salt'].items()
+                                    if k not in ('token_ids', 'prompt_ids')})
+                self._data('[DONE]')
+                return
+            command = {'/v1/session/export': 'EXPORT', '/v1/session/reset': 'CLEAR',
+                       '/v1/session/clear': 'CLEAR', '/v1/session/import': 'IMPORT'}.get(self.path)
+            if not command:
+                return self._send(404, {'error': 'not found'})
+            if command == 'IMPORT':
+                if set(body) != {'id'} or not valid_id(body['id']):
+                    raise ValueError('expected a checkpoint id')
+                command += ' ' + body['id']
+            elif body:
+                raise ValueError('expected an empty object')
+            return self._send(200, self.server.control(command))
+        except CheckpointError as exc:
+            self._send(exc.status, exc.details)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            self._failure(400, str(exc))
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            self._failure(502, 'Glimmer session operation failed')
+        finally:
+            transport.LOCK.release()
+
+    def _failure(self, status, message):
+        if self.streaming:
+            self._data(json.dumps({'error': {'message': message}}))
+        else:
+            self._send(status, {'error': message})
+
+    def _data(self, data):
+        if not self.disconnected:
+            try:
+                self.wfile.write(('data: ' + data + '\n\n').encode())
+                self.wfile.flush()
+            except OSError:
+                # Finish draining the authoritative native turn even if the
+                # listener has lost the client. Never replay it automatically.
+                self.disconnected = True
+
+    def _event(self, delta, finish=None, **extra):
+        if not self.streaming:
+            self.streaming = self.close_connection = True
+            self.stream_id, self.created = f'chatcmpl-{time.time_ns()}', int(time.time())
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+            except OSError:
+                self.disconnected = True
+        self._data(json.dumps(dict(id=self.stream_id, object='chat.completion.chunk',
+                                   created=self.created, model=MODEL, **extra,
+                                   choices=[dict(index=0, delta=delta, finish_reason=finish)])))
+
+
+EFFORTS = ('low', 'medium', 'high', 'xhigh')
+
+
+def valid_id(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def _int4_activation_rows(meta, prompt, work, *, pl30=False, start=0):
     # One QKV pack per prompt row even on the last layer. Only its O,
     # gate/up and down packs shrink. A marker never relaxes other profiles.
     expected = 52 * 4 * (prompt + work) + 1 + work
@@ -190,7 +319,7 @@ def _int4_activation_rows(meta, prompt, work, *, pl30=False):
     if 'last_row_prefill' in ctr:
         if not pl30 or ctr['last_row_prefill'] is not True:
             raise ValueError('invalid last-row PREFILL profile')
-        tiles = (prompt + 511) // 512
+        tiles = (start % 512 + prompt + 511) // 512
         projections = meta['gpu']['prefill_projections']
         if type(projections) is not int or projections != (51 * 8 + 2) * tiles + 6 + 1:
             raise ValueError('invalid last-row PREFILL projections')
@@ -282,6 +411,12 @@ class Server(transport.Server):
         setup = _package_module()
         runner = Path(args.glimmer_runner).resolve(strict=True)
         draft = os.getenv('SALT_GLIMMER_DFLASH2')
+        mode = os.getenv('SALT_GLIMMER_SESSION', 'independent')
+        self.append = mode == 'append'
+        self.directory = None
+        if mode not in ('independent', 'append') or (self.append and
+                (not int4 or not draft or vision or gb not in (12, 32))):
+            raise ValueError('append requires text-only INT4, DFlash2 and Metal PL30 or long resident CUDA')
         reader_keys = ('SALT_GLIMMER_TARGET_READERS', 'SALT_GLIMMER_DRAFT_READERS')
         reader_env = {k: os.environ[k] for k in reader_keys if k in os.environ}
         if any(v not in {str(i) for i in range(1, workers + 1)} for v in reader_env.values()):
@@ -309,15 +444,41 @@ class Server(transport.Server):
                 command.append('--vision')
             if int4:
                 command.append('--int4')
-            self.child = subprocess.Popen(command,
-                pass_fds=fds, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                env={k: os.environ[k] for k in ('PATH', 'HOME', 'TMPDIR', 'LANG', *reader_keys) if k in os.environ})
+            if self.append:
+                path = Path(os.getenv('SALT_GLIMMER_KV_DIR', str(Path.home() / '.salt/glimmer-kv')))
+                if not path.is_absolute():
+                    raise ValueError('expected an absolute private checkpoint directory')
+                path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, fd)
+                st = os.fstat(fd)
+                if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                    raise ValueError('Glimmer checkpoint directory must be private and owned by this user')
+                # The package pins include tokenizer and template; never bind
+                # host paths, addresses or a platform-specific binary hash.
+                binding = json.dumps(['GLKV001', 'salt-fractional-bf16-split-v1',
+                                      setup.INT4, setup.INT4_DRAFT], sort_keys=True,
+                                     separators=(',', ':')).encode()
+                command.extend(['--append', str(fd), hashlib.sha256(binding).hexdigest()])
+                fds += (fd,)
+                self.directory = os.dup(fd)
+            try:
+                self.child = subprocess.Popen(command,
+                    pass_fds=fds, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    env={k: os.environ[k] for k in ('PATH', 'HOME', 'TMPDIR', 'LANG', *reader_keys) if k in os.environ})
+            except BaseException:
+                if self.directory is not None:
+                    os.close(self.directory)
+                raise
         try:
             if self.child.stdin is None:
                 raise RuntimeError('Glimmer startup pipe unavailable')
-            self.child.stdin.write(layout)
-            self.child.stdin.flush()
-            ready = self._read(180 if gb == 32 else 60).split()
+            os.set_blocking(self.child.stdin.fileno(), False)
+            deadline = time.monotonic() + (180 if gb == 32 else 60)
+            self._write_native(layout, deadline)
+            ready = self._read(deadline - time.monotonic()).split()
+            if self.append and (not ready or ready.pop() != b'append-live-v1'):
+                raise RuntimeError('append serving requires the live Glimmer runner, not a checker or legacy build')
             if vision and (not ready or ready.pop() != b'vision'):
                 raise RuntimeError('Glimmer image encoder not engaged')
             if draft and (len(ready) != 11 or ready.pop() != b'dflash2'):
@@ -389,17 +550,144 @@ class Server(transport.Server):
                     'formats': ['png', 'jpeg'], 'max_image_bytes': IMAGE_BYTES,
                     'max_pixels': IMAGE_PIXELS, 'max_encoder_edge': self.framing.image_edge,
                     'max_tokens': (self.framing.image_edge // 28) ** 2})
+            if self.append:
+                if self.info['arithmetic'] != 'salt-fractional-bf16-split-v1':
+                    raise RuntimeError('incompatible session arithmetic')
+                self.info.update(independent_requests=False, session_mode='append',
+                                 streaming=True, checkpoint_format='GLKV001')
             ThreadingHTTPServer.__init__(self, (args.host, args.port), Handler)
         except BaseException:
+            if self.directory is not None:
+                os.close(self.directory)
+                self.directory = None
             self._close_child(abort=True)
             raise
 
-    def complete(self, prompt, cap, proof):
+    def catalog(self):
+        entries = []
+        with os.scandir(self.directory) as files:
+            for f in files:
+                if valid_id(f.name) and f.is_file(follow_symlinks=False):
+                    st = f.stat(follow_symlinks=False)
+                    if st.st_nlink != 1 or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                        continue
+                    entries.append({'id': f.name, 'bytes': st.st_size})
+                    if len(entries) == 1024:
+                        break
+        return {'object': 'list', 'data': entries, 'limit': 1024}
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            if self.directory is not None:
+                os.close(self.directory)
+                self.directory = None
+
+    def _write_native(self, data, deadline):
+        # Nonblocking writes cannot strand bytes in a buffered flush on close.
+        fd = self.child.stdin.fileno()
+        remaining = memoryview(data)
+        while remaining:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([], [fd], [], left)[1]:
+                raise RuntimeError('native write deadline exceeded')
+            try:
+                n = os.write(fd, remaining)
+            except BlockingIOError:
+                continue
+            if n <= 0:
+                raise RuntimeError('native write made no progress')
+            remaining = remaining[n:]
+
+    def control(self, command, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + self.request_timeout
+        try:
+            self._write_native((command + '\n').encode('ascii'), deadline)
+            line = self._read(deadline - time.monotonic())
+            if line == b'REFUSED checkpoint\n':
+                raise ValueError('checkpoint refused: export a committed turn; import a valid local id into an empty session')
+            if line == b'ERROR checkpoint\n':
+                raise CheckpointError(500, 'checkpoint storage operation failed')
+            if command == 'EXPORT' and line == b'CONFLICT checkpoint\n':
+                raise CheckpointError(409, 'checkpoint destination conflicts with the export')
+            if command == 'EXPORT' and line.startswith(b'UNSYNCED checkpoint '):
+                match = re.fullmatch(rb'UNSYNCED checkpoint ([0-9a-f]{64})\n', line)
+                if not match:
+                    raise RuntimeError('invalid checkpoint publication frame')
+                raise CheckpointError(500, 'checkpoint visible; durability unconfirmed',
+                                      match[1].decode('ascii'))
+            data = json.loads(line)
+            if (not 0 <= data['position'] < self.info['context_tokens'] or
+                    not 0 <= data['turns'] <= data['position'] or
+                    data['pending'] is not bool(data['turns']) or
+                    not 0 <= data['effort'] < len(EFFORTS)):
+                raise RuntimeError('invalid state frame')
+            if command.startswith(('IMPORT ', 'EXPORT')):
+                if (not valid_id(data['id']) or data['bytes'] <= 0 or
+                        (command.startswith('IMPORT ') and command[7:] != data['id'])):
+                    raise RuntimeError('invalid checkpoint frame')
+            data['reasoning_effort'] = EFFORTS[data.pop('effort')]
+            return dict(data, native_pid=self.child.pid, context_tokens=self.info['context_tokens'],
+                        mode='append', format='GLKV001', phase='READY')
+        except (OSError, RuntimeError, KeyError, TypeError, json.JSONDecodeError):
+            self._close_child(abort=True)
+            raise RuntimeError('invalid native session control')
+
+    def _stream_result(self, cap, event, deadline):
+        # os.read can return several TOK frames and the final COMMIT together.
+        # The ordinary transport expects exactly one line, so drain this
+        # request completely before releasing the single-flight lock.
+        pending, tokens, sent = bytearray(), [], ''
+        event({'role': 'assistant'})
+        while True:
+            while b'\n' not in pending:
+                left = deadline - time.monotonic()
+                fd = self.child.stdout.fileno()
+                if left <= 0 or not select.select([fd], [], [], left)[0]:
+                    raise RuntimeError('stream deadline exceeded')
+                chunk = os.read(fd, 65536)
+                if not chunk or len(pending) + len(chunk) > 1 << 20:
+                    raise RuntimeError('invalid stream frame')
+                pending.extend(chunk)
+            line, _, pending = pending.partition(b'\n')
+            if not line.startswith(b'TOK '):
+                if pending or json.loads(line)['token_ids'] != tokens:
+                    raise RuntimeError('stream disagrees with native result')
+                return line, sent
+            group = [int(t) for t in line.split()[1:]]
+            if (not 1 <= len(group) <= 8 or len(tokens) + len(group) > cap or
+                    any(not 0 <= t < 202048 for t in group)):
+                raise RuntimeError('invalid target tokens')
+            tokens.extend(group)
+            # Reuse the exact recipient parser; never stream private channels
+            # or a trailing partial Unicode character from a byte fallback.
+            visible = self.framing.content(tokens).rstrip('\ufffd')
+            if not visible.startswith(sent):
+                raise RuntimeError('non-monotone token decode')
+            if len(visible) > len(sent):
+                event({'content': visible[len(sent):]})
+                sent = visible
+
+    def complete(self, prompt, cap, proof, event=None):
+        deadline = time.monotonic() + self.request_timeout
+        state = self.control('STATUS', deadline) if self.append else None
         if cap is None:
+            if state and state['turns']:
+                prompt.setdefault('reasoning_effort', state['reasoning_effort'])
             prompt, cap, proof = self.framing.prompt(prompt, self.info['max_content_bytes'],
                                                      self.info['max_output_tokens'])
         ids, effort = prompt[:2]
         image = prompt[2] if len(prompt) == 3 else None
+        if state and state['turns']:
+            if effort != state['reasoning_effort']:
+                raise ValueError('reasoning effort is fixed by the first turn')
+            # The pinned system header ends at the first EOT. The target
+            # already owns its history, including non-user-directed tokens.
+            ids = ids[ids.index(200008) + 1:]
+            if not ids or ids[0] != START:
+                raise ValueError('invalid Glimmer continuation header')
         if proof or len(ids) + cap > self.info['context_tokens']:
             raise ValueError('Glimmer request exceeds context or uses unsupported proof')
         if not self.available() or self.child.stdin is None:
@@ -407,14 +695,37 @@ class Server(transport.Server):
         start = time.monotonic()
         try:
             frame = (f'IMAGE {len(ids)} {cap} {image[0]} {image[1]}' if image else f'RUN {len(ids)} {cap}')
-            self.child.stdin.write((frame + '\n' + ' '.join(map(str, ids)) + '\n').encode('ascii'))
+            if state:
+                frame = f'TURN {len(ids)} {cap} {EFFORTS.index(effort)} {int(event is not None)}'
+                self._write_native((frame + '\n').encode('ascii'), deadline)
+                ack = self._read(deadline - time.monotonic())
+                if ack == b'REFUSED admission\n':
+                    raise AdmissionError('insufficient context for pending token, turn and output cap')
+                if ack != b'START\n':
+                    raise RuntimeError('invalid native admission')
+                frame = ''
+            else:
+                frame += '\n'
+            self._write_native((frame + ' '.join(map(str, ids)) + '\n').encode('ascii'), deadline)
             if image:
-                self.child.stdin.write(image[2])
-            self.child.stdin.flush()
-            raw = self._read(self.request_timeout)
+                self._write_native(image[2], deadline)
+            if event:
+                raw, sent = self._stream_result(cap, event, deadline)
+            else:
+                raw, sent = self._read(deadline - time.monotonic()), ''
             if raw.startswith(b'FATAL '):
                 raise RuntimeError(raw.decode('ascii').strip())
             meta = json.loads(raw)
+            loaded, prompt_rows = 0, len(ids)
+            if state:
+                session = meta['session']
+                loaded, prompt_rows = session['loaded_tokens'], session['prefill_tokens']
+                if (loaded != state['position'] or session['turns'] != state['turns'] + 1 or
+                        session['pending'] is not True or session['suffix_tokens'] != len(ids) or
+                        session['synthetic_close'] != int(state['close_needed']) or
+                        prompt_rows != len(ids) + int(state['pending']) + session['synthetic_close']):
+                    raise ValueError('invalid native turn boundary')
+                meta['kv_cache'] = dict(mode='live', loaded_tokens=loaded, saved_tokens=meta['position'])
             v = meta.get('vision')
             if image:
                 if (not isinstance(v, dict) or v['backend'] != self.vision_backend or v['grid'] != list(image[:2]) or
@@ -431,7 +742,7 @@ class Server(transport.Server):
                     any(t in END for t in tokens[:-1]) or
                     reason != ('stop' if tokens[-1] in END else 'length') or
                     (reason == 'length' and len(tokens) != cap) or
-                    meta['position'] != len(ids) + len(tokens) - 1 or
+                    meta['position'] != loaded + prompt_rows + len(tokens) - 1 or
                     not 0 < meta['resident_bytes'] < self.limit or
                     not 0 <= meta['peak_rss_bytes'] < self.limit):
                 raise ValueError('response invariant failed')
@@ -531,7 +842,7 @@ class Server(transport.Server):
                     draft_gpu -= 10 * draft['blocks']
                 # Long CUDA walks in 4K chunks. Metal walks the whole prompt
                 # once, using B512 operator tiles even for the 8K profile.
-                passes = (len(ids) + 4095) // 4096 if graph else 1
+                passes = (prompt_rows + 4095) // 4096 if graph else 1
                 if graph:
                     ctr = meta['cuda_graph']
                     drafts = draft['blocks'] if draft else 0
@@ -548,15 +859,22 @@ class Server(transport.Server):
                                     fixed.get('layers', [])[-1:] == [51] and
                                     meta.get('target_advice_first_stream') == 16 and
                                     ctr.get('split_exp') is True and 'target_file_views' not in meta)
-                activation_rows = _int4_activation_rows(meta, len(ids), work, pl30=last_row_profile)
-                if (meta['int4'] != {'global_q4_rows': 13 * (len(ids) + work),
+                activation_rows = _int4_activation_rows(meta, prompt_rows, work, pl30=last_row_profile, start=loaded)
+                if (meta['int4'] != {'global_q4_rows': 13 * (prompt_rows + work),
                                      'gpu_vision_projections': vision_jobs if gpu and image else 0,
                                      'gpu_draft_projections': draft_gpu,
-                                     'local_bf16_rows': 39 * (len(ids) + work),
+                                     'local_bf16_rows': 39 * (prompt_rows + work),
                                      'activation_rows': activation_rows,
                                      'layers': 52 * (passes + walks)}):
                     raise ValueError('INT4 execution mismatch')
             content = self.framing.content(tokens)
+            if event:
+                if not content.startswith(sent):
+                    raise RuntimeError('invalid stream finalization')
+                if content != sent:
+                    event({'content': content[len(sent):]})
+        except AdmissionError:
+            raise
         except (OSError, RuntimeError, TypeError, AttributeError, KeyError, ValueError) as exc:
             self._close_child(abort=True)
             raise RuntimeError(f'Glimmer native completion failed: {exc}') from exc
@@ -566,8 +884,8 @@ class Server(transport.Server):
                 'created': int(time.time()), 'model': MODEL,
                 'choices': [{'index': 0, 'finish_reason': reason,
                              'message': {'role': 'assistant', 'content': content}}],
-                'usage': {'prompt_tokens': len(ids), 'completion_tokens': len(tokens),
-                          'total_tokens': len(ids) + len(tokens)}, 'x_salt': meta}
+                'usage': {'prompt_tokens': loaded + prompt_rows, 'completion_tokens': len(tokens),
+                          'total_tokens': loaded + prompt_rows + len(tokens)}, 'x_salt': meta}
 
 
 def serve_from_args(args):

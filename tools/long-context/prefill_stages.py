@@ -162,7 +162,6 @@ def process(args, setup, ids, start, dest):
             setup.package(args.draft, int4=True, draft=True) as (side, extra):
         fds = tuple(files[name].fileno() for name in setup.SHARDS) + (side['model.safetensors'].fileno(),)
         command = [str(runner), '8', '32', *map(str, fds), '--int4']
-        proc = subprocess.Popen(command, pass_fds=fds, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         stop = threading.Event()
         errors = []
         peak = 0
@@ -194,9 +193,10 @@ def process(args, setup, ids, start, dest):
                         proc.terminate()
                     return
         watcher = threading.Thread(target=monitor)
-        watcher.start()
         lines = []
+        proc = subprocess.Popen(command, pass_fds=fds, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
+            watcher.start()
             if proc.stdin is None or proc.stdout is None:
                 raise RuntimeError('missing native pipes')
             proc.stdin.write(layout + extra)
@@ -223,10 +223,17 @@ def process(args, setup, ids, start, dest):
                 raise RuntimeError((proc.returncode, errors))
         finally:
             stop.set()
-            watcher.join()
+            if watcher.ident is not None:
+                watcher.join()
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait()
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None and not pipe.closed:
+                    try:
+                        pipe.close()
+                    except BrokenPipeError:
+                        pass
     base = verify()
     tests = [dict(item.split('=') for item in line.split()[2:]) for line in lines if line.startswith('END test ')]
     references = [dict(item.split('=') for item in line.split()[2:]) for line in lines if line.startswith('END reference ')]

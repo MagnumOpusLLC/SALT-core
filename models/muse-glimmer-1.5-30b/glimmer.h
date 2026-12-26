@@ -70,6 +70,11 @@
 #define GL_BACKEND "cpu"
 #endif
 
+/* Opt-in live serving uses the existing split track, not offline WAVE files. */
+#if defined(GL_BF_SPLIT) && (defined(GL_METAL_RING_PREFILL) || defined(GL_LONG_CUDA))
+#define GL_SESSION_V1 1
+#endif
+
 /* Target bank count is part of the compiled host/device layout. */
 #ifndef GL_TARGET_BANKS
 #define GL_TARGET_BANKS 3
@@ -82,7 +87,7 @@
 #error "Seven banks require the spread5 profile"
 #endif
 
-/* One pinned MLX affine group-64 text track, independent turns. */
+/* Model geometry shared by the independent and append entry points. */
 enum {
     H = 6656, F = 19968, VOCAB = 202048, LAYERS = 52, HEADS = 32,
     DIM = 128, Q = HEADS * DIM, KV = 2 * DIM, WINDOW = 2048,
@@ -626,6 +631,12 @@ typedef struct {
     } metal;
 #endif
     GlVision vision;
+#ifdef GL_SESSION_V1
+    struct {
+        int dir, turns, effort, stream;
+        unsigned char compatibility[32];
+    } session;
+#endif
     GlDraft draft[];
 } Glimmer;
 #ifdef GL_LONG_CUDA

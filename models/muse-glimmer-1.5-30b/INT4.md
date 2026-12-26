@@ -37,7 +37,13 @@ subsequent metadata-only check use `check` instead. The target receipt covers
 all four shards even for text-only service. Omit `SALT_GLIMMER_VISION=1` to
 keep image input disabled; omit the assistant download/authentication and
 `--glimmer-dflash2` for ordinary decode. Use the same HTTP text and inline
-[PNG/JPEG request format](SETUP.md#optional-still-image-input). No cross-request reuse, video, streaming or proof.
+[PNG/JPEG request format](SETUP.md#optional-still-image-input). The default
+independent mode has no cross-request reuse, video, streaming or proof.
+
+For **live multi-turn text, SSE and explicit KV export/import**, use the
+[append serving guide](SERVING.md). This requires a matching DFlash2 assistant,
+BF16-split and the Metal PL30 ring or long CUDA-resident build. Do not enable
+vision for append mode.
 
 Follow the model license and use policy. Run from the repository root in a
 clean shell. `GLIMMER_QUANT` and `GLIMMER_DEVICE` select the build;
@@ -111,7 +117,7 @@ SALT_GLIMMER_QUANT=int4 SALT_GLIMMER_VISION=1 SALT_API_HOST=127.0.0.1 SALT_API_P
 
 CUDA already specializes its local and global address calculations; the
 Metal switches do not configure CUDA. For bounded offline replay see
-[long-context tools](../../tools/long-context/README.md). The HTTP server
-uses a persistent process, not shared request history. Do not enable
+[long-context tools](../../tools/long-context/README.md). The default HTTP
+mode keeps the process alive but not the conversation. Do not enable
 `SALT_TEXT_MANIFEST_DUMP` on this backend. Keep state and prompt IDs private;
 see the [state notice](../../docs/COGNITIVE-STATE-RISK.md).
