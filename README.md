@@ -65,6 +65,15 @@ Check reproducibility within the same model, quantization track and package.
 Matching output tokens alone does not prove byte-identical KV or complete state.
 Model weights are not included. Obtain each source separately and follow its license.
 
+### Experimental: Muse Glimmer 1.5 30B
+
+Select `--backend glimmer` for independent, greedy, loopback requests.
+Use either the [Meta INT4 guide](models/muse-glimmer-1.5-30b/INT4.md)
+(CPU, Metal graph, GB10 CUDA) or the [MLX Q4 guide](models/muse-glimmer-1.5-30b/SETUP.md).
+The packages, assistant revisions and arithmetic tracks are not interchangeable.
+The 8K Metal ring profile is opt-in. Glimmer does not enable persistent HTTP
+history or execution-manifest dumping. The supported-model list above is unchanged.
+
 ### Packages outside active support
 
 > [!WARNING]
@@ -127,6 +136,20 @@ measurements, not repeat averages or a controlled comparison of MTP overhead.
 - **Qwen4:** M4 Pro `whole-prompt` B512, CTX5120, 6 GB plan and 4.5 GB
   external RSS cutoff; DGX Spark GB10 CUDA B192, CTX2048, 36 GB full or
   6 GB partial. [Benchmark report](models/qwen4-35b-a3b/PERFORMANCE.md)
+
+### Glimmer INT4 serving results
+
+With eight workers, B512 and DFlash2 X8, the **M4 Pro Metal** ring build
+averaged **239.745 s** for 7,936 inputs and 256 outputs (26.983 ms/input,
+100.315 ms/post-first advance, 34.170 whole tk/s; three runs). Mean HTTP
+time fell 5.12% at this length but rose 1.56% at 155 inputs. The **GB10
+resident CUDA** default took **13.400 s** for 3,840 inputs and 256 outputs
+(1.095 ms/input, 36.014 ms/advance, 305.675 whole tk/s; one run).
+
+These are separate reference workloads, not a hardware speed ratio.
+See [Glimmer performance](models/muse-glimmer-1.5-30b/PERFORMANCE.md) for
+configuration, memory, the public launcher check and saved-prefix timings
+through 1,044,480 restored rows.
 
 ## Build and test
 

@@ -1,0 +1,13 @@
+{
+  "model": "muse-glimmer-1.5-30b",
+  "messages": [
+    {
+      "role": "user",
+      "content": "What is the capital of France? Answer with just the city name."
+    }
+  ],
+  "temperature": 0,
+  "max_tokens": 64,
+  "reasoning_effort": "low",
+  "stream": false
+}

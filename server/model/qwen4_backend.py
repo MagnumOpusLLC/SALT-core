@@ -57,6 +57,11 @@ def _prompt(body, max_bytes=100, max_output=16):
 
 class Handler(BaseHTTPRequestHandler):
     server: Server
+    model_id = MODEL
+    engine_name = "Qwen4"
+
+    def parse_prompt(self, body, max_bytes, max_output):
+        return _prompt(body, max_bytes, max_output)
 
     def _send(self, status, payload):
         raw = json.dumps(payload, separators=(",", ":")).encode()
@@ -68,11 +73,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/v1/models":
-            if self.server.child.poll() is not None:
+            if not self.server.available():
                 self._send(503, {"error": "native engine terminated"})
                 return
             self._send(200, {"object": "list", "data": [
-                {"id": MODEL, "object": "model", "owned_by": "salt",
+                {"id": self.model_id, "object": "model", "owned_by": "salt",
                  "x_salt": self.server.info}]})
         else:
             self._send(404, {"error": "not found"})
@@ -86,15 +91,15 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= self.server.body_limit:
                 raise ValueError("request length refused")
             info = self.server.info
-            prompt, cap, proof = _prompt(json.loads(self.rfile.read(length)),
-                                         info["max_content_bytes"], info["max_output_tokens"])
+            prompt, cap, proof = self.parse_prompt(
+                json.loads(self.rfile.read(length)), info["max_content_bytes"], info["max_output_tokens"])
             if proof and info["backend"] == "cuda-device":
                 raise ValueError("GB10 live builds do not include proof mode")
         except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
             self._send(400, {"error": str(exc)})
             return
         if not LOCK.acquire(blocking=False):
-            self._send(429, {"error": "Qwen4 native engine busy"})
+            self._send(429, {"error": f"{self.engine_name} native engine busy"})
             return
         try:
             result = self.server.complete(prompt, cap, proof)
@@ -215,6 +220,9 @@ class Server(ThreadingHTTPServer):
         except BaseException:
             self._close_child()
             raise
+
+    def available(self):
+        return self.child.poll() is None
 
     def _read(self, timeout):
         stream = self.child.stdout

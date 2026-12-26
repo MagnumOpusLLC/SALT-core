@@ -15,6 +15,13 @@ explicitly: the server default `qwen` selects legacy Qwen3.6.
 - [Qwen4-35B-A3B](../README.md#qwen4-quick-start) (`--backend qwen4`) —
   authenticated MLX affine-Q4 text package with independent greedy HTTP requests.
 
+### Experimental adapter
+
+- Muse Glimmer 1.5 30B (`--backend glimmer`): [Meta INT4](muse-glimmer-1.5-30b/INT4.md)
+  or [MLX Q4](muse-glimmer-1.5-30b/SETUP.md). Loopback, independent requests,
+  optional still image and matching DFlash2 assistant. No shared HTTP history.
+  [INT4 serving and saved-prefix measurements](muse-glimmer-1.5-30b/PERFORMANCE.md).
+
 ### Outside active support
 
 Read the [known defects and precautions](../README.md#packages-outside-active-support)

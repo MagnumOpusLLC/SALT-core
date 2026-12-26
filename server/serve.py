@@ -59,8 +59,10 @@ def build_parser():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--backend", choices=("qwen", "gemma4", "maple", "qwen4"), default="qwen",
+    p.add_argument("--backend", choices=("qwen", "gemma4", "maple", "qwen4", "glimmer"), default="qwen",
                    help="model execution backend (default: qwen)")
+    p.add_argument("--glimmer-package", help="authenticated Muse Glimmer MLX or Meta INT4 directory")
+    p.add_argument("--glimmer-runner", help="model-owned glimmer-native executable")
     p.add_argument("--qwen4-bin", default=None,
                    help="authenticated Qwen4 MLX Q4 model.bin")
     p.add_argument("--qwen4-runner", default=None,
@@ -1217,6 +1219,13 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     global ARGS
     ARGS = build_parser().parse_args()
+    if ARGS.backend == "glimmer":
+        try:
+            from glimmer_backend import serve_from_args
+            return serve_from_args(ARGS)
+        except (ImportError, ValueError, RuntimeError, OSError) as exc:
+            print(f"[glimmer-serve] setup failed: {exc}", file=sys.stderr, flush=True)
+            return 2
     if ARGS.backend == "qwen4":
         from qwen4_backend import serve_from_args
         try:

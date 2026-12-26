@@ -611,14 +611,16 @@ salt-gpu.metallib: tools/build-metal-library.py src/gpu_metal.m \
                    src/gpu_metal_ops_source.h
 	python3 tools/build-metal-library.py --output $@
 
+CUDA_Q4_HDR = src/gpu_cuda_q4.cuh src/gpu_cuda_q4_plan.h src/gpu_cuda_q4_packed.cuh \
+              src/gpu_cuda_q4_tile6.cuh include/salt/tensorops.h
 models/gemma4-26b-a4b/src/gemma4_mtp_cuda_tiled.o: override NVCC += -DSALT_CUDA_TILED_PREFILL=1
 models/gemma4-26b-a4b/src/gemma4_mtp_cuda.o models/gemma4-26b-a4b/src/gemma4_mtp_cuda_tiled.o: \
         models/gemma4-26b-a4b/src/gemma4_mtp_cuda.cu models/gemma4-26b-a4b/src/gemma4_mtp_cuda.h \
-        src/gpu_cuda.cu src/gpu_cuda_text_kv.cuh src/gpu_cuda_ranges.h src/gpu_cuda_prefill.cuh $(HDR)
+        src/gpu_cuda.cu src/gpu_cuda_text_kv.cuh src/gpu_cuda_ranges.h src/gpu_cuda_prefill.cuh $(CUDA_Q4_HDR) $(HDR)
 	$(NVCC) -O2 -std=c++14 -arch=$(CUDA_ARCH) --fmad=false \
 		-Xcompiler=-ffp-contract=off $(INC) -c $< -o $@
 
-src/gpu_cuda.o: src/gpu_cuda.cu src/gpu_cuda_ranges.h include/salt/gpu.h include/salt/gpu_resource.h
+src/gpu_cuda.o: src/gpu_cuda.cu $(CUDA_Q4_HDR) src/gpu_cuda_ranges.h include/salt/gpu.h include/salt/gpu_resource.h
 	$(NVCC) -O2 -std=c++14 -arch=$(CUDA_ARCH) --fmad=false \
 		-Xcompiler=-ffp-contract=off $(INC) -c src/gpu_cuda.cu -o src/gpu_cuda.o
 
