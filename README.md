@@ -71,8 +71,11 @@ Select `--backend glimmer` for independent, greedy, loopback requests.
 Use either the [Meta INT4 guide](models/muse-glimmer-1.5-30b/INT4.md)
 (CPU, Metal graph, GB10 CUDA) or the [MLX Q4 guide](models/muse-glimmer-1.5-30b/SETUP.md).
 The packages, assistant revisions and arithmetic tracks are not interchangeable.
-The 8K Metal ring profile is opt-in. Glimmer does not enable persistent HTTP
-history or execution-manifest dumping. The supported-model list above is unchanged.
+Independent requests remain the default. For one trusted loopback client,
+[append mode](models/muse-glimmer-1.5-30b/SERVING.md) keeps live text history,
+streams responses and supports explicit checkpoint export/import. It requires
+INT4 DFlash2 with BF16-split on the opt-in 8K Metal ring profile or long
+CUDA-resident build. Execution-manifest dumping remains off.
 
 ### Packages outside active support
 

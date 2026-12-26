@@ -19,7 +19,9 @@ explicitly: the server default `qwen` selects legacy Qwen3.6.
 
 - Muse Glimmer 1.5 30B (`--backend glimmer`): [Meta INT4](muse-glimmer-1.5-30b/INT4.md)
   or [MLX Q4](muse-glimmer-1.5-30b/SETUP.md). Loopback, independent requests,
-  optional still image and matching DFlash2 assistant. No shared HTTP history.
+  optional still image and matching DFlash2 assistant. For a single trusted
+  client, [INT4 append mode](muse-glimmer-1.5-30b/SERVING.md) adds live text
+  history, streaming and explicit KV export/import.
   [INT4 serving and saved-prefix measurements](muse-glimmer-1.5-30b/PERFORMANCE.md).
 
 ### Outside active support

@@ -1,6 +1,6 @@
 /* Qualification build only, after native generation and all device fences.
  * Hash logical rows, never rejected candidates, spare ring seats or pointers.
- * The independently framed HTTP requests have no persistent chat state. */
+ * Append qualification hashes precisely the bytes delivered by EXPORT. */
 #include "sha256.h"
 static void gl_check_hex(SaltSha256 *s, const char *name) {
     uint8_t b[32];
@@ -14,7 +14,7 @@ static void gl_check_ring(SaltSha256 *s, const uint16_t *x, int width, int cap,
     for (int i=begin;i<end;i++)
         salt_sha256_update(s,x+(i%cap)*width,(size_t)width*sizeof(*x));
 }
-static void gl_check_state(Glimmer *g, int count) {
+static int gl_check_state(Glimmer *g, int count) {
     SaltSha256 kv, state;
     salt_sha256_init(&kv);
     const int pos=g->position, first=pos>=WINDOW ? pos-WINDOW+1 : 0;
@@ -32,6 +32,17 @@ static void gl_check_state(Glimmer *g, int count) {
     }
     state=kv;
     gl_check_hex(&kv,"active_kv_sha256");
+#ifdef GL_SESSION_V1
+    if (g->session.dir) {
+        GlTransfer io = {.fd=-1};
+        char id[65];
+        salt_sha256_init(&io.hash);
+        if (transfer_state(g, &io, id)) return -1;
+        printf(",\"active_state_sha256\":\"%s\"", id);
+        return 0;
+    }
+#endif
+    /* Independent requests retain their existing qualification domain. */
     salt_sha256_update(&state,GL_FORMAT,sizeof GL_FORMAT);
     const int fields[]={g->count,count,pos,g->selected,g->assisted};
     salt_sha256_update(&state,fields,sizeof fields);
@@ -47,4 +58,5 @@ static void gl_check_state(Glimmer *g, int count) {
         salt_sha256_update(&state,d->features,(size_t)(pos-d->context_end)*DF_INPUT*sizeof(float));
     }
     gl_check_hex(&state,"active_state_sha256");
+    return 0;
 }

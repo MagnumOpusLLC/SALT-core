@@ -6,6 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,6 +21,29 @@ class StageTests(unittest.TestCase):
         with patch.object(stages, 'process') as launch:
             stages.execute(args, None, None)
         return [call.args[-2:] for call in launch.call_args_list]
+
+    def test_failed_monitor_start_reaps_process(self):
+        with tempfile.TemporaryDirectory() as path, contextlib.ExitStack() as stack:
+            root = Path(path)
+            runner = root / 'runner'
+            runner.write_bytes(b'fixture')
+            args = SimpleNamespace(states=root, runner=runner, target=root, draft=root,
+                                   identities={runner: stages.hashlib.sha256(b'fixture').hexdigest()})
+            handle = stack.enter_context(runner.open('rb'))
+            setup = SimpleNamespace(SHARDS=['fixture'], package=lambda *args, **kw:
+                                    contextlib.nullcontext(({'fixture': handle, 'model.safetensors': handle}, b'')))
+            stack.enter_context(patch.object(stages.subprocess, 'run', return_value=SimpleNamespace(returncode=1)))
+            stack.enter_context(patch.object(stages.subprocess, 'check_output', return_value=''))
+            mock = stack.enter_context(patch.object(stages.subprocess, 'Popen')).return_value
+            mock.poll.return_value = None
+            mock.stdin.closed = mock.stdout.closed = False
+            stack.enter_context(patch.object(stages.threading.Thread, 'start', side_effect=RuntimeError('start failed')))
+            with self.assertRaisesRegex(RuntimeError, 'start failed'):
+                stages.process(args, setup, None, 0, 0)
+            mock.terminate.assert_called_once()
+            mock.wait.assert_called_once()
+            mock.stdin.close.assert_called_once()
+            mock.stdout.close.assert_called_once()
 
     def test_one_position_never_calls_producer(self):
         for pos in stages.STAGES:

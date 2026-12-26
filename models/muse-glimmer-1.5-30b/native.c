@@ -3,6 +3,9 @@
 #if (defined(GL_METAL_STREAM_SHARD) || defined(GL_METAL_DECODE_IO) || defined(GL_METAL_NO_RA)) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #endif
+#if defined(__linux__) && defined(GL_LONG_CUDA) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* renameat2 / RENAME_NOREPLACE */
+#endif
 #include "glimmer.h"
 #include "salt/bitmath.h"
 #include "salt/kernels.h"
@@ -388,18 +391,54 @@ Glimmer *gl_allocate(size_t bank_bytes, size_t *planned, uint64_t limit) {
     return allocate(bank_bytes, planned, limit, 0);
 }
 
-#ifdef GL_CHECK_STATE
-#include "check_state.inc"
-#endif
 #ifdef GL_PREFILL_STAGES
 int gl_prefill_stages(Glimmer *g);
 #else
+#ifdef GL_SESSION_V1
+#include "session.inc"
+#endif
+#ifdef GL_CHECK_STATE
+#include "check_state.inc"
+#endif
 static int serve(Glimmer *g) {
     char frame[96];
     while (fgets(frame, sizeof frame, stdin)) {
         GlVision *v = &g->vision;
         v->tokens = v->completed = v->first = 0;
         v->ns = v->read_bytes = 0;
+        int input = 0;
+#if defined(GL_SESSION_V1) || (defined(GL_CUDA_GRAPH) && defined(GL_RESIDENT))
+        int origin = 0;
+#endif
+#ifdef GL_SESSION_V1
+        if (g->session.dir) {
+            int result = session_control(g, frame);
+            if (result < 0) return -1;
+            if (result) continue;
+            int count, effort, stream;
+            if (sscanf(frame, "TURN %d %d %d %d", &count, &g->cap, &effort, &stream) != 4 ||
+                count < 1 || count > GL_POSITIONS || (unsigned)effort >= 4 || (unsigned)stream > 1 ||
+                g->cap < 1 || g->cap > MAX_OUTPUT) return -1;
+            origin = g->position;
+            int pending = !!g->session.turns;
+            int close_turn = pending && g->selected != 200008 && g->selected != 200001;
+            input = origin + pending + close_turn;
+            if (input > GL_POSITIONS - count - g->cap || (pending && effort != g->session.effort)) {
+                puts("REFUSED admission");
+                if (fflush(stdout)) return -1;
+                continue;
+            }
+            /* The last emitted token is still pending. Consume it exactly
+             * once together with the next suffix; close capped turns in C. */
+            if (pending && GL_PROMPT(g)[origin] != g->selected) return -1;
+            if (close_turn) GL_PROMPT(g)[origin + 1] = 200008;
+            g->session.effort = effort;
+            g->session.stream = stream;
+            g->count = input + count;
+            puts("START");
+            if (fflush(stdout)) return -1;
+        } else
+#endif
         if (!strncmp(frame, "IMAGE ", 6)) {
             if (!v->enabled || sscanf(frame, "IMAGE %d %d %d %d", &g->count, &g->cap,
                                       &v->height, &v->width) != 4 ||
@@ -409,7 +448,7 @@ static int serve(Glimmer *g) {
         } else if (sscanf(frame, "RUN %d %d", &g->count, &g->cap) != 2) return -1;
         if (g->count < 1 || g->count > GL_POSITIONS || g->cap < 1 || g->cap > MAX_OUTPUT ||
             g->count > GL_POSITIONS - g->cap) return -1;
-        for (int i = 0; i < g->count; i++) {
+        for (int i = input; i < g->count; i++) {
             int id;
             if (scanf("%d", &id) != 1 || id < 0 || id >= VOCAB) return -1;
             GL_PROMPT(g)[i] = id;
@@ -420,6 +459,9 @@ static int serve(Glimmer *g) {
                        (id == VI_END) != (v->first && i == v->first + v->tokens)) return -1;
         }
         if (getchar() != '\n') return -1;
+#ifdef GL_SESSION_V1
+        if (g->session.dir && GL_PROMPT(g)[input] != (g->session.turns ? 200022 : 200000)) return -1;
+#endif
         if (v->tokens) {
             size_t bytes = (size_t)v->height * v->width * VI_PATCH * VI_PATCH * 3;
             if (!v->first || fread(GL_IMAGE_RGB(g), 1, bytes, stdin) != bytes) return -1;
@@ -437,6 +479,15 @@ static int serve(Glimmer *g) {
         }
         int stop = g->selected == 200001 || g->selected == 200008;
         putchar('{');
+#ifdef GL_SESSION_V1
+        if (g->session.dir) {
+            memcpy(GL_PROMPT(g) + g->count, g->output, (size_t)n * sizeof(int));
+            ++g->session.turns;
+            printf("\"session\":{\"turns\":%d,\"loaded_tokens\":%d,\"prefill_tokens\":%d,"
+                   "\"suffix_tokens\":%d,\"pending\":true,\"synthetic_close\":%d},",
+                   g->session.turns, origin, g->count-origin, g->count-input, input-origin-(origin!=0));
+        }
+#endif
         if (v->tokens) {
             if (v->completed != VI_LAYERS) return -1;
             printf("\"vision\":{\"backend\":\"" GL_VISION "\",\"grid\":[%d,%d],\"tokens\":%d,"
@@ -483,7 +534,7 @@ static int serve(Glimmer *g) {
 #ifdef GL_CHECK_STATE
         if (g->assisted && (g->draft->context_end<0 || g->draft->context_end>g->position ||
                            g->position-g->draft->context_end>=WINDOW)) return -1;
-        gl_check_state(g,n);
+        if (gl_check_state(g,n)) return -1;
 #endif
 #ifdef GL_INT4
         printf(",\"int4\":{\"activation_rows\":%" PRIu64 ",\"global_q4_rows\":%" PRIu64
@@ -680,7 +731,7 @@ static int serve(Glimmer *g) {
 #ifdef GL_CUDA_GRAPH
         const GlTraffic *a = &g->rotation.draft_traffic;
 #ifdef GL_RESIDENT
-        if (p->loads || d->loads || a->loads || g->rotation.started || g->cuda.visits[0] != (uint64_t)((g->count + CONTEXT-1)/CONTEXT)*LAYERS) return -1;
+        if (p->loads || d->loads || a->loads || g->rotation.started || g->cuda.visits[0] != (uint64_t)((g->count - origin + CONTEXT-1)/CONTEXT)*LAYERS) return -1;
         printf(",\"residency\":{\"weight_arena_bytes\":%zu,\"load_ns\":%" PRIu64
                ",\"target_layers\":%d,\"draft_layers\":%d,\"source_fds_closed\":%d,\"rotation_timers_active\":false}",
                RESOURCES(g).loaded, RESOURCES(g).load_ns, LAYERS, g->assisted ? DF_LAYERS : 0, SHARDS + g->assisted
@@ -755,6 +806,18 @@ static int arg(const char *s, int maximum) {
 
 int main(int argc, char **argv) {
     Files files = {0};
+#if defined(GL_SESSION_V1) && !defined(GL_PREFILL_STAGES)
+    int directory = 0;
+    const char *identity = NULL;
+    if (argc > 3 && !strcmp(argv[argc-3], "--append")) {
+        struct stat st;
+        directory = arg(argv[argc-2], INT_MAX);
+        identity = argv[argc-1];
+        if (directory < 3 || fstat(directory, &st) || !S_ISDIR(st.st_mode) ||
+            st.st_uid != geteuid() || (st.st_mode & 077) || strlen(identity) != 64) return 2;
+        argc -= 3;
+    }
+#endif
 #ifdef GL_INT4
     if (argc < 2 || strcmp(argv[argc-1], "--int4")) return 2;
     argc--;
@@ -804,6 +867,15 @@ int main(int argc, char **argv) {
     Glimmer *g = allocate(retain ? bound : ROLLING_BYTES, &planned, limit, assisted);
 #endif
     if (!g) return 2;
+#if defined(GL_SESSION_V1) && !defined(GL_PREFILL_STAGES)
+    if (directory) {
+        if (!assisted || image || salt_sha256_hex_parse(identity, g->session.compatibility)) {
+            gl_free(g);
+            return 2;
+        }
+        g->session.dir = directory;
+    }
+#endif
     g->retained_head = retain;
     g->workers = workers;
 #if defined(GL_CUDA_GRAPH) && !defined(GL_RESIDENT)
@@ -896,7 +968,15 @@ int main(int argc, char **argv) {
 #else
            sizeof g->keys + sizeof g->values,
 #endif
-           assisted ? " dflash2" : "", image ? " vision" : "");
+           assisted ? " dflash2" : "",
+#if defined(GL_SESSION_V1) && !defined(GL_PREFILL_STAGES)
+#ifdef GL_CHECK_STATE
+           g->session.dir ? " append-check-v1" :
+#else
+           g->session.dir ? " append-live-v1" :
+#endif
+#endif
+           image ? " vision" : "");
 #ifdef GL_PREFILL_STAGES
     if (!fflush(stdout)) rc = gl_prefill_stages(g) ? 1 : 0;
 #else

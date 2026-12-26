@@ -351,7 +351,7 @@ static void mg_prompt_tile(Glimmer *g, int layer, int ffn) {
 #else
     if (g->decoding || g->walk_rows<=2*GL_BF_PART) return;
 #endif
-    unsigned tile=(unsigned)g->tile/MAX_BATCH+1;
+    unsigned tile=(unsigned)(g->tile+(g->start-g->tile)%MAX_BATCH)/MAX_BATCH+1;
     if (tile%2 && g->tile+g->batch<g->walk_rows) return;
     uint64_t progress=MG_DONE_SCALE*(g->metal.epoch+layer)+ffn*(CONTEXT/MAX_BATCH)+tile;
     mg_end(g);
