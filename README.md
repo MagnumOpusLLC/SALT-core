@@ -65,6 +65,15 @@ Check reproducibility within the same model, quantization track and package.
 Matching output tokens alone does not prove byte-identical KV or complete state.
 Model weights are not included. Obtain each source separately and follow its license.
 
+### Experimental: Muse Glimmer 1.5 30B
+
+Select `--backend glimmer` for independent, greedy, loopback requests.
+Use either the [Meta INT4 guide](models/muse-glimmer-1.5-30b/INT4.md)
+(CPU, Metal graph, GB10 CUDA) or the [MLX Q4 guide](models/muse-glimmer-1.5-30b/SETUP.md).
+The packages, assistant revisions and arithmetic tracks are not interchangeable.
+The 8K Metal ring profile is opt-in. Glimmer does not enable persistent HTTP
+history or execution-manifest dumping. The supported-model list above is unchanged.
+
 ### Packages outside active support
 
 > [!WARNING]

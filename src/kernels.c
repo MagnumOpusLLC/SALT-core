@@ -1087,14 +1087,17 @@ int salt_q4_multi_batch(SaltBatchJob *jobs, int njobs) {
 static void *q4_batch_worker_tiled(void *arg) {
     SaltBatchJob *j = (SaltBatchJob *)arg;
     const int C = j->C, B = j->B;
+    /* The fixed scale/bias table is a hoisting limit, not a dot-width
+     * limit. Group-aligned wide rows stream metadata at each weight block
+     * just like the single-row SIMD path. Never split a dot or grow scratch. */
+    const int ng = C / SALT_MLX4_GROUP + (C % SALT_MLX4_GROUP != 0);
+    const int wide = ng > SALT_SIMD_Q4_MAX_GROUPS_PER_ROW;
+    if (wide && C % SALT_MLX4_GROUP != 0) return &q4_batch_worker_failed;
     for (int r = j->r0; r < j->r1; r++) {
         const uint32_t *vr = j->vals + (size_t)r * (C / 8);
-        int ng = (C + SALT_MLX4_GROUP - 1) / SALT_MLX4_GROUP;
         float srow[SALT_SIMD_Q4_MAX_GROUPS_PER_ROW];
         float brow[SALT_SIMD_Q4_MAX_GROUPS_PER_ROW];
-        if (ng > SALT_SIMD_Q4_MAX_GROUPS_PER_ROW)
-            return &q4_batch_worker_failed;
-        for (int g = 0; g < ng; g++) {
+        if (!wide) for (int g = 0; g < ng; g++) {
             size_t absg = ((size_t)r * C + (size_t)g * SALT_MLX4_GROUP)
                           / SALT_MLX4_GROUP;
             uint32_t sb = (uint32_t)j->scales[absg] << 16;
@@ -1120,11 +1123,18 @@ static void *q4_batch_worker_tiled(void *arg) {
                 for (int a8 = 0; a8 < 8; a8++)
                     a[t][a8] = vdupq_n_f32(0.0f);
             for (cb = 0; cb + (WB - 1) < C; cb += WB) {
-                /* srow[] holds this row's groups pre-resolved to
-                 * ABSOLUTE scale offsets; group for column cb is
-                 * cb/64 (32-block never straddles 64). */
-                float32x4_t sv = vdupq_n_f32(srow[cb / SALT_MLX4_GROUP]);
-                float32x4_t bv = vdupq_n_f32(brow[cb / SALT_MLX4_GROUP]);
+                int group = cb / SALT_MLX4_GROUP;
+                float scale, bias;
+                if (wide) {
+                    size_t index = (size_t)r * ng + group;
+                    scale = bf16_to_f32(load_u16_unaligned(j->scales, index));
+                    bias = j->biases ? bf16_to_f32(load_u16_unaligned(j->biases, index)) : 0.0f;
+                } else {
+                    scale = srow[group];
+                    bias = brow[group];
+                }
+                float32x4_t sv = vdupq_n_f32(scale);
+                float32x4_t bv = vdupq_n_f32(bias);
                 /* decode WB floats into 8 NEON regs, ONCE per block */
                 float32x4_t w0, w1, w2, w3, w4, w5, w6, w7;
                 uint32_t u0 = vr[cb / 8 + 0], u1 = vr[cb / 8 + 1];
@@ -1267,7 +1277,9 @@ int salt_q4_matvec_batch_rows(const uint32_t *vals, const uint16_t *scales,
     SaltBatchJob job;
     if (!vals || !scales || !xs || !ys || R < 1 || C < 1 || B < 1 ||
         (C % 8) != 0 || r0 < 0 || r0 > r1 || r1 > R ||
-        C / SALT_MLX4_GROUP > SALT_SIMD_Q4_MAX_GROUPS_PER_ROW)
+        C > INT_MAX - (SALT_MLX4_GROUP - 1) ||
+        (C > SALT_SIMD_Q4_MAX_GROUPS_PER_ROW * SALT_MLX4_GROUP &&
+         C % SALT_MLX4_GROUP != 0))
         return -1;
     if (r0 == r1) return 0;
     memset(&job, 0, sizeof job);
@@ -1284,6 +1296,8 @@ int salt_q4_matvec_batch_rows(const uint32_t *vals, const uint16_t *scales,
 #ifdef __aarch64__
     if (a12_tiled_ok() && (C % 32) == 0)
         return q4_batch_worker_tiled(&job) != NULL ? -1 : 0;
+    /* The non-tiled worker requires a bounded metadata table. */
+    if (C / SALT_MLX4_GROUP > SALT_SIMD_Q4_MAX_GROUPS_PER_ROW) return -1;
     return q4_batch_worker(&job) != NULL ? -1 : 0;
 #else
     return q4_batch_worker_x86(&job) != NULL ? -1 : 0;

@@ -66,7 +66,6 @@ int salt_tensor_storage_validate(const SaltTensorStorageSpec *storage,
         storage->source_class > SALT_TENSOR_SOURCE_SELECTED ||
         storage->resource_kind > SALT_TENSOR_RESOURCE_SHARED ||
         storage->encoding < SALT_TENSOR_ENCODING_F32 ||
-        storage->encoding > SALT_TENSOR_ENCODING_AFFINE_Q6 ||
         (storage->flags & ~(uint32_t)(SALT_TENSOR_STORAGE_OPTIONAL_BIAS |
                                      SALT_TENSOR_STORAGE_DECODED_F32)) != 0 ||
         multiply_u64(rows, cols, &elements) != 0)
@@ -121,6 +120,22 @@ int salt_tensor_storage_validate(const SaltTensorStorageSpec *storage,
             storage->auxiliary_bytes != 0 ||
             storage->auxiliary_2_bytes != 0)
             return -1;
+        break;
+    }
+    case SALT_TENSOR_ENCODING_FRACTIONAL_Q4:
+    case SALT_TENSOR_ENCODING_AFFINE_Q4_F16:
+    case SALT_TENSOR_ENCODING_SYMMETRIC_I8_F16: {
+        int signed8 = storage->encoding == SALT_TENSOR_ENCODING_SYMMETRIC_I8_F16;
+        uint32_t group = storage->encoding == SALT_TENSOR_ENCODING_FRACTIONAL_Q4 ? 256u : 32u;
+        expected_group_bytes = elements / group * 2u;
+        if (storage->group_size != group || cols % group || storage->flags ||
+            storage->value_bytes != elements / (signed8 ? 1u : 2u) ||
+            storage->scale_bytes != expected_group_bytes ||
+            storage->bias_bytes != (signed8 ? 0u : expected_group_bytes) ||
+            !range_valid(storage->value_offset, storage->value_bytes) ||
+            !range_valid(storage->scale_offset, storage->scale_bytes) ||
+            (!signed8 && !range_valid(storage->bias_offset, storage->bias_bytes)) ||
+            storage->auxiliary_bytes || storage->auxiliary_2_bytes) return -1;
         break;
     }
     case SALT_TENSOR_ENCODING_ROW_INT2:

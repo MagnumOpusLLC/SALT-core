@@ -7,7 +7,7 @@
       "snapshot_path": "models/gemma4-26b-a4b/compat/v6/Makefile",
       "snapshot_sha256": "f34e7285395963b84600379f3a3a1065c3f1d5d38dc8d04c2f7776b07fb8e212",
       "live_projection": "pin-live-source-v1",
-      "live_sha256": "bbf1d71c3dcb2933a904e587382fe5d6291142faf52a024d809aa8ae67412927"
+      "live_sha256": "afbb7a28d87960d8f0e633069c721c2932323a7dc8788bd95ca79a7b96146e7f"
     },
     {
       "logical_path": "include/salt/model.h",
@@ -91,7 +91,7 @@
       "snapshot_path": "models/gemma4-26b-a4b/compat/v6/server/serve.py",
       "snapshot_sha256": "2cafc3835c8a9f8f1006223262751ea00b79a981d66a88350ebc1e70508b7c8e",
       "live_projection": "pin-live-source-v1",
-      "live_sha256": "113b37988da7418abc603f6d387614d1752a3106aa1dce78337ae69e70517ebc"
+      "live_sha256": "c8f29c18c8e5c7bb290c91b622652633c286c64288e395ab2e2a66ccfa08176f"
     },
     {
       "logical_path": "src/attn_batch.c",
@@ -99,6 +99,13 @@
       "snapshot_sha256": "fc2f17eecba2d8b7fa62e4b9fc3bf196d8981308bac6eed0c3c732b67cbe691d",
       "live_projection": "pin-live-source-v1",
       "live_sha256": "f26070861db2c38d33f5139590e06a80dc53efa63c542c51542e09dbfef0e676"
+    },
+    {
+      "logical_path": "src/kernels.c",
+      "snapshot_path": "models/gemma4-26b-a4b/compat/v6/src/kernels.c",
+      "snapshot_sha256": "ab8ce59b37b2246081682a65e1f9eacee1df311abede5c759caeb41af4d66b69",
+      "live_projection": "pin-live-source-v1",
+      "live_sha256": "fbbd3f5f3f2823d7c96cfb17f6d1e754c3c8b660e74d1ed00d50327bcc2ccb76"
     },
     {
       "logical_path": "src/model.c",

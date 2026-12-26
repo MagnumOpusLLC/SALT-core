@@ -174,7 +174,8 @@ int salt_manifest_bind_text_program(
         for (uint32_t layer = 0; layer < program->layer_count; layer++) {
             const SaltTextLayerExecDesc *layer_desc =
                 program->layers[layer].descriptor;
-            if (!layer_desc || !layer_desc->experts) return -1;
+            if (!layer_desc || (layer_desc->expert_count && !layer_desc->experts))
+                return -1;
             for (uint32_t expert = 0; expert < layer_desc->expert_count; expert++) {
                 const SaltTextExpertDesc *source = &layer_desc->experts[expert];
                 SaltManifestExpert *target;

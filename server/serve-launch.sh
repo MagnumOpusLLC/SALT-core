@@ -7,13 +7,24 @@ VENV=${SALT_SERVER_VENV:-$ROOT/.venv}
 PYTHON=${SALT_SERVER_PYTHON:-$VENV/bin/python3}
 SALT_BIN=${SALT_BIN:-$ROOT/salt}
 
-unset SALT_QWEN4_ASSISTANT
+unset SALT_QWEN4_ASSISTANT SALT_GLIMMER_DFLASH2
 raw_args=("$@")
 args=()
 preload_kv=""
 preload_kv_set=0
 for ((i = 0; i < ${#raw_args[@]}; i = i + 1)); do
     case "${raw_args[$i]}" in
+        --glimmer-dflash2|--glimmer-dflash2=*)
+            if [[ -n ${SALT_GLIMMER_DFLASH2+x} ]]; then
+                printf 'Specify --glimmer-dflash2 only once\n' >&2; exit 2
+            fi
+            if [[ ${raw_args[$i]} == --glimmer-dflash2 ]]; then
+                i=$((i + 1)); draft=${raw_args[$i]-}
+            else
+                draft=${raw_args[$i]#*=}
+            fi
+            [[ $draft == /* ]] || { printf 'Expected absolute assistant directory\n' >&2; exit 2; }
+            export SALT_GLIMMER_DFLASH2=$draft ;;
         --qwen4-assistant|--qwen4-assistant=*)
             if [[ -n ${SALT_QWEN4_ASSISTANT+x} ]]; then
                 printf 'Specify --qwen4-assistant only once\n' >&2; exit 2
@@ -119,6 +130,9 @@ if ((backend_count > 1)); then
     exit 2
 fi
 
+if [[ -n ${SALT_GLIMMER_DFLASH2+x} && $backend != glimmer ]]; then
+    printf '%s\n' '--glimmer-dflash2 requires --backend glimmer' >&2; exit 2
+fi
 if [[ -n ${SALT_QWEN4_ASSISTANT+x} && $backend != qwen4 ]]; then
     printf '%s\n' '--qwen4-assistant requires --backend qwen4' >&2; exit 2
 fi

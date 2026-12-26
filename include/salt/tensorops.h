@@ -24,7 +24,11 @@ typedef enum SaltTensorEncoding {
     SALT_TENSOR_ENCODING_AFFINE_Q8 = 4,
     SALT_TENSOR_ENCODING_NVFP4 = 5,
     SALT_TENSOR_ENCODING_ROW_INT2 = 6,
-    SALT_TENSOR_ENCODING_AFFINE_Q6 = 7
+    SALT_TENSOR_ENCODING_AFFINE_Q6 = 7,
+    /* FP16 metadata. Fractional offsets precede scale; affine minima follow it. */
+    SALT_TENSOR_ENCODING_FRACTIONAL_Q4 = 8,
+    SALT_TENSOR_ENCODING_AFFINE_Q4_F16 = 9,
+    SALT_TENSOR_ENCODING_SYMMETRIC_I8_F16 = 10
 } SaltTensorEncoding;
 
 /* Source ownership is independent from execution backend. STATIC names one

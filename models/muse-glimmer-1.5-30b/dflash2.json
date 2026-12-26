@@ -1,0 +1,15 @@
+{
+  "repo": "kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
+  "revision": "5cff2e6493d8983b9d8510efc8163f3bd4696238",
+  "files": {
+    "config.json": [
+      1256,
+      "4ff8e912e093590f9d7bc8c94b1fd334cff47a04"
+    ],
+    "model.safetensors": [
+      1711014953,
+      "5cc2579db6d4b047b6e58df2cc68715a5915dcf0e57646cc1121639c89997297"
+    ]
+  },
+  "header_sha256": "903146d52f035dafac7a50b37d4e3455f97779d709a6f5c69dfdd3da0927c492"
+}
